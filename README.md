@@ -1,0 +1,55 @@
+# Appalti del Comune di Genova
+
+An internal Italian-language dashboard for Genoa’s ANAC procurement records.
+
+The **Appalti ANAC** tab covers lots published in 2024–2026. Its network links each primary CPV category to its awardees. Category bubble area shows reported award amounts or lot values. Awardee bubble area shows the number of distinct lots won. Drag left or right to turn the network and up or down to tilt it. Scroll to zoom, hold Shift and drag to pan, or use **Rotazione (°)** to rotate in the plane of the screen. **Ripristina vista** restores the starting view. Click a bubble to keep its links and details visible. Click empty space or press Esc to clear the selection.
+
+Use the quarterly slider or **Riproduci** to follow the network by the lot’s publication quarter. Positions, the camera, and the bubble-size scale stay fixed across quarters. The caption shows how many lots have a linked awardee or a reported award amount, and pinning a bubble reveals its quarterly trend. The starting view aggregates all periods within the sidebar filters. The time slider applies to the network. The totals and tables follow the sidebar filters.
+
+The awardee export joins to lots by CIG. The awardee table links suppliers to their categories and counts the distinct lots in each category. The lot table shows all linked awardees for each CIG. Monetary figures are counted once per lot because the source gives lot-level amounts.
+
+**Analisi ANAC** uses the 2024–2025 exports to show where cost centres could review similar direct awards together. The value chart offers centres with enough single-lot procedures to match the lot count of their largest multi-lot procedure. It selects single-lot procedures by proximity to the multi-lot procedure’s first publication date. All lots in a procedure must belong to the selected centre. The supplier-team detail shows distinct procedures alongside lots won together.
+
+The **Frequenza acquisti** tab opens on quarterly procedure and lot counts from the 2023–2026 ordinary CIG exports. Filter by publication year, CPV category or code, or awarded status. Use **SmartCIG 2023** to search the separate archive by contract title and see record counts by reporting quarter. **Dettaglio pilota** ranks families by reported award value and compares the dates and suppliers of their last two observed purchases. The supplier table and quarterly network offer additional detail. Framework agreements are references and their call-offs count as purchase events. Select a CIG to inspect offers and unit prices where available.
+
+The cost-centre heatmap shows distinct procedures by publication quarter. Hover over a cell for the procedure and lot counts. Click it to open **Appalti ANAC** with the centre, quarter, CPV filters, and awarded-status filter from that selection. Cells for 2023 open the archived lots and show that supplier details are unavailable.
+
+**Confronto fornitori** compares awarded goods or services from 2024–2026. The heatmap shows the distinct suppliers across matching lots in each primary CPV and quarter. Click a cell to filter cases by that CPV and quarter, then select a case to review its lots and awardees. Each case contains at least two distinct lots with different awardees. Use the title match to find candidates and check the order lines or specifications to confirm equivalence.
+
+## 2023 procurement data
+
+The historical CSVs contain records for the Comune di Genova (tax code `00856930102`) from all 12 months of ANAC’s [ordinary CIG archive](https://www.dati.gov.it/node/view-dataset/dataset?id=64a3fcfd-bf5f-484d-96cd-a19804ae5bf0) and [SmartCIG archive](https://www.dati.gov.it/node/view-dataset/dataset?id=1db62cf5-7698-4d3d-903a-ed48d6d38e1d).
+
+- [Ordinary CIG](datasets/ANAC_CIG_Comune_di_Genova_2023.csv) contains 1,004 distinct lots with a publication date and a primary CPV code. ANAC marks 690 lots as awarded. The file preserves the framework CIG where available and records the outcome reporting date in `data_comunicazione_esito`.
+- [SmartCIG](datasets/ANAC_SmartCIG_Comune_di_Genova_2023.csv) contains 3,489 distinct records with a reporting date. The source supplies contract titles and types. CPV codes, award outcomes, and publication dates are unavailable in this archive.
+
+Use the ordinary CIG data for publication counts by CPV. Use SmartCIG reporting dates and contract titles to find records for review.
+
+## Run locally
+
+Requires Python 3.12 or newer.
+
+```sh
+uv venv --python 3.12
+source .venv/bin/activate
+uv pip install -r requirements.txt
+streamlit run app.py
+```
+
+Open the URL printed by Streamlit. The dashboard opens on **Appalti ANAC**. The sidebar follows the selected tab and remembers its filters when you switch views.
+
+## Enable the ANAC assistant
+
+Set `OPENAI_API_KEY` in the server environment. The **Appalti ANAC** assistant uses `gpt-6-luna` to add or edit charts in the current session. Queries inherit the sidebar filters. An explicit filter in a request applies to that chart without moving the sidebar controls. The app computes the aggregates locally and sends Luna only query status and result shape. The ANAC dashboard remains available without credentials.
+
+1. Ask `Mostrami i primi cinque centri di costo per valore dei lotti nel 2025.`
+2. Follow with `Mostralo come tabella.`
+3. Ask `Sostituisci la rete con l’andamento trimestrale delle aggiudicazioni.` Use **Ripristina dashboard ANAC** to restore the baseline.
+
+The [ANAC tool guide](docs/anac-tooling.md) covers extending the tools. The assistant code, tool definitions, and [runtime instructions](dashboard_agents/anac/instructions.md) live in `dashboard_agents/anac/`.
+
+## Verify
+
+```sh
+python -m unittest discover -s tests -v
+```

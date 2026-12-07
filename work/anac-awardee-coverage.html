@@ -1,0 +1,36 @@
+<section id="anac-awardee-coverage" data-viz-composition>
+  <div data-viz-container></div>
+  <script type="application/json" data-viz-chart>
+    {
+      "id": "anac-awardee-coverage",
+      "title": "Genoa’s ANAC awardee coverage falls sharply in the 2026 export",
+      "description": "Lots marked awarded, grouped by publication year. The 2026 extract runs through 29 October.",
+      "height": 240,
+      "spec": {
+        "type": "bar",
+        "x": "year",
+        "y": "share",
+        "yDomain": [0, 1],
+        "yLabel": "Share with a linked awardee",
+        "showValues": true,
+        "valueFormat": { "style": "percent", "maximumFractionDigits": 1 },
+        "tooltipFields": [
+          { "field": "linked", "label": "Awarded lots with a linked awardee" },
+          { "field": "awarded", "label": "Lots marked awarded" }
+        ]
+      },
+      "columns": ["year", "share", "linked", "awarded"],
+      "rows": [
+        ["2024", 0.9949531362653208, 1380, 1387],
+        ["2025", 0.9512017479970867, 1306, 1373],
+        ["2026 partial", 0.0088008800880088, 8, 909]
+      ]
+    }
+  </script>
+</section>
+<script type="module">
+  import { mountChart } from "https://persistent.oaistatic.com/plugins/visualize/charts/1.8.1/element.js";
+  const root = document.getElementById("anac-awardee-coverage");
+  const config = JSON.parse(root.querySelector("[data-viz-chart]").textContent);
+  mountChart(root.querySelector("[data-viz-container]"), config);
+</script>

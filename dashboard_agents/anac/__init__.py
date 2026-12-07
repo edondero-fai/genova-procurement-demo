@@ -1,0 +1,1 @@
+"""Appalti ANAC assistant."""

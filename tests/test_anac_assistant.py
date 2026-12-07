@@ -1,0 +1,173 @@
+import json
+import os
+import unittest
+from decimal import Decimal
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx
+from openai import OpenAI
+from streamlit.testing.v1 import AppTest
+
+from anac_queries import AnacData, Query, QueryError, aggregate_anac, trend_rows
+from procurement import ProcurementLot
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def lot(cig, date, center, amount, award=None, procedure_id=""):
+    return ProcurementLot(
+        cig, date, int(date[:4]), "OGGETTO PRIVATO", "LAVORI", "AFFIDAMENTO DIRETTO", center,
+        "45200000-9", "Lavori", "AGGIUDICATA", Decimal(amount),
+        Decimal(award) if award is not None else None, procedure_id,
+    )
+
+
+def tool(name, arguments, call_id):
+    return {
+        "type": "function_call", "name": name, "arguments": json.dumps(arguments),
+        "call_id": call_id, "id": f"fc_{call_id}", "status": "completed",
+    }
+
+
+def final(status="done", message=None):
+    return {"type": "message", "id": "msg", "status": "completed", "role": "assistant", "content": [
+        {"type": "output_text", "text": json.dumps({"status": status, "message": message}), "annotations": []},
+    ]}
+
+
+class AnacAssistantTests(unittest.TestCase):
+    def test_local_aggregate_grain_scope_and_coverage(self):
+        data = AnacData(
+            [lot("A", "2025-01-03", "Centro Alfa", "100", "80", "P1"),
+             lot("B", "2025-07-12", "Centro Alfa", "200", procedure_id="P1"),
+             lot("C", "2025-07-12", "Centro Beta", "300", "0")],
+            [lot("D", "2023-04-04", "Centro Alfa", "400")],
+            {"A": {"123", "456"}, "B": {"123"}}, {"123": "Fornitore A", "456": "Fornitore B"},
+        )
+
+        def result(metric, group_by=(), filters=(), scope=None, top_n=None):
+            query = Query(metric=metric, group_by=list(group_by), filters=list(filters), top_n=top_n)
+            return aggregate_anac(data, scope or {}, query)
+
+        self.assertEqual(result("lot_amount").rows, [((), Decimal(600))])
+        self.assertEqual(result("procedure_count").rows, [((), 1)])
+        self.assertEqual(result("awardee_count").rows, [((), 2)])
+        self.assertEqual(result("lot_count", ["awardee"], top_n=1).rows, [(("Fornitore A",), 2)])
+        with self.assertRaisesRegex(QueryError, "per lotto"):
+            result("award_amount", ["awardee"])
+        self.assertEqual(result("award_amount", ["quarter"]).rows, [
+            (("2025-T1",), Decimal(80)), (("2025-T3",), Decimal(0)),
+        ])
+        quarterly = Query(metric="award_amount", group_by=["quarter"], filters=[], top_n=None)
+        self.assertEqual(trend_rows(aggregate_anac(data, {}, quarterly), quarterly), [
+            (("2025-T1",), Decimal(80)), (("2025-T2",), None), (("2025-T3",), Decimal(0)),
+        ])
+        self.assertEqual(result("award_amount").missing, 1)
+        history = result("award_amount", ["year"], [{"dimension": "year", "values": ["2023"]}],
+                         {"quarter": ("2025-T1",), "cost_center": ("Centro Alfa",)})
+        self.assertEqual(history.rows, [(("2023",), None)])
+        self.assertTrue(history.historical)
+        self.assertFalse(history.has_values)
+        with self.assertRaisesRegex(QueryError, "ambiguo"):
+            result("lot_count", filters=[{"dimension": "cost_center", "values": ["centro"]}])
+        self.assertFalse(result("lot_count", scope={"cost_center": ("Nessun centro",)}).has_values)
+
+    def test_default_tab_and_missing_key(self):
+        with patch.dict(os.environ, {"OPENAI_API_KEY": ""}):
+            app = AppTest.from_file(str(ROOT / "app.py"), default_timeout=20).run()
+        self.assertEqual(app.session_state.active_view, "Appalti ANAC")
+        self.assertEqual([tab.label for tab in app.tabs],
+                         ["Appalti ANAC", "Analisi ANAC", "Frequenza acquisti"])
+        self.assertTrue(app.text_input(key="anac_prompt").disabled)
+        self.assertEqual(len(app.get("bidi_component")), 1)
+        self.assertFalse(app.exception, list(app.exception))
+
+    def test_demo_tool_cycle_and_atomic_failure(self):
+        ranking = {"metric": "lot_amount", "group_by": ["cost_center"],
+                   "filters": [{"dimension": "year", "values": ["2025"]}], "top_n": 5}
+        trend = {"metric": "award_amount", "group_by": ["quarter"], "filters": [], "top_n": None}
+        outputs = iter([
+            tool("query_anac", ranking, "rank"),
+            tool("apply_chart", {"chart_id": None, "query_id": "q1", "kind": "bar"}, "add"),
+            final(),
+            tool("apply_chart", {"chart_id": "grafico-1", "query_id": None, "kind": "table"}, "edit"),
+            final(),
+            tool("query_anac", trend, "trend"),
+            tool("apply_chart", {"chart_id": "rete", "query_id": "q1", "kind": "line"}, "replace"),
+            final(),
+            tool("set_network", {"measure": "award_amount"}, "restore"),
+            final(),
+            tool("set_network", {"measure": "lot_amount"}, "failed"),
+            None,
+        ])
+        requests = []
+
+        def respond(request):
+            requests.append(json.loads(request.content))
+            output = next(outputs)
+            if output is None:
+                return httpx.Response(500, json={"error": {"message": "Test failure"}})
+            return httpx.Response(200, json={
+                "id": "resp_anac", "object": "response", "model": "gpt-6-luna",
+                "created_at": 1, "status": "completed", "output": [output],
+            })
+
+        def make_client(**kwargs):
+            return OpenAI(http_client=httpx.Client(transport=httpx.MockTransport(respond)), **kwargs)
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}), patch("openai.OpenAI", side_effect=make_client):
+            app = AppTest.from_file(str(ROOT / "app.py"), default_timeout=20).run()
+            app.sidebar.multiselect(key="anac_year").set_value([2026]).run()
+
+            def submit(prompt):
+                app.text_input(key="anac_prompt").set_value(prompt)
+                next(button for button in app.button if button.label == "Aggiorna vista").click().run()
+                self.assertFalse(app.exception, list(app.exception))
+
+            submit("Mostra i primi cinque centri di costo per valore dei lotti nel 2025")
+            self.assertEqual(len(app.get("vega_lite_chart")), 1)
+            self.assertEqual(len(app.get("bidi_component")), 1)
+            self.assertEqual(app.sidebar.multiselect(key="anac_year").value, [2026])
+            self.assertTrue(any("Anno di pubblicazione · 2025" in caption.value for caption in app.caption))
+
+            app.session_state["active_view"] = "Spesa pro capite"
+            app.run()
+            app.session_state["active_view"] = "Appalti ANAC"
+            app.run()
+            submit("Mostralo come tabella")
+            table = next(item.value for item in app.dataframe if "Valore dei lotti (€)" in item.value)
+            self.assertEqual(len(table), 5)
+            self.assertTrue(table["Valore dei lotti (€)"].is_monotonic_decreasing)
+            self.assertEqual(len(app.session_state.anac_layout.charts), 1)
+
+            submit("Sostituisci la rete con l’andamento trimestrale delle aggiudicazioni")
+            self.assertFalse(app.get("bidi_component"))
+            self.assertEqual(len(app.get("vega_lite_chart")), 1)
+            submit("Ripristina la rete con il valore delle aggiudicazioni")
+            self.assertEqual(len(app.get("bidi_component")), 1)
+            self.assertEqual(app.session_state.anac_layout.network_measure, "award_amount")
+            submit("Passa al valore dei lotti")
+            self.assertTrue(any("non disponibile" in item.value for item in app.error))
+            self.assertEqual(app.session_state.anac_layout.network_measure, "award_amount")
+            app.button(key="anac_reset").click().run()
+            self.assertNotIn("anac_layout", app.session_state)
+            self.assertEqual(len(app.get("bidi_component")), 1)
+
+        self.assertTrue(all(payload["model"] == "gpt-6-luna" and payload["store"] is False for payload in requests))
+        statuses = [
+            json.loads(item["output"]) for payload in requests for item in payload["input"]
+            if item.get("type") == "function_call_output"
+        ]
+        shapes = [status for status in statuses if "query_id" in status]
+        self.assertTrue(shapes)
+        self.assertTrue(all(set(shape) == {"status", "query_id", "rows", "cardinalities", "truncated"} for shape in shapes))
+        self.assertEqual(json.loads(requests[3]["input"][0]["content"])["layout"]["last_edited"], "grafico-1")
+        ranking_names = table["Centro di costo"].tolist()
+        for payload in requests:
+            serialized = json.dumps(payload["input"], ensure_ascii=False)
+            self.assertTrue(all(name not in serialized for name in ranking_names))
+
+
+if __name__ == "__main__":
+    unittest.main()

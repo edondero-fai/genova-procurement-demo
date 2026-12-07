@@ -1,0 +1,123 @@
+.network-viewport {
+    display: block;
+    width: 100%;
+    height: clamp(24rem, 55vw, 37rem);
+    cursor: grab;
+    touch-action: none;
+    user-select: none;
+    overflow: hidden;
+}
+
+.network-viewport.dragging {
+    cursor: grabbing;
+}
+
+.network-link {
+    stroke: #8e9eb3;
+    stroke-opacity: 0.23;
+}
+
+.network-link.highlighted {
+    stroke: #bf6510;
+    stroke-opacity: 0.95;
+    stroke-width: 1.5;
+}
+
+.selected-node {
+    stroke: #bf6510;
+    stroke-width: 2;
+}
+
+.network-selection {
+    margin: 0 0 0.75rem;
+    font-weight: 600;
+}
+
+.network-coverage {
+    font-size: 0.875rem;
+    margin: 0.35rem 0 0.75rem;
+}
+
+.network-timeline label {
+    flex: 1;
+}
+
+.network-timeline input {
+    flex: 1;
+    min-width: 5rem;
+}
+
+.network-trend {
+    margin: 0 0 0.75rem;
+}
+
+.network-purchase-details {
+    font-size: 0.875rem;
+    margin-bottom: 0.75rem;
+}
+
+.network-purchase-details p {
+    margin: 0 0 0.3rem;
+}
+
+.network-trend svg {
+    display: block;
+    width: min(100%, 28rem);
+}
+
+.trend-line {
+    fill: none;
+    stroke: var(--st-text-color, #475569);
+    stroke-width: 1.5;
+}
+
+.trend-point {
+    fill: var(--st-text-color, #475569);
+}
+
+.trend-quarter {
+    stroke: #bf6510;
+    stroke-dasharray: 3 2;
+}
+
+.network-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 1rem;
+    color: var(--st-text-color, inherit);
+}
+
+.network-controls label {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+}
+
+.network-controls button {
+    border: 1px solid var(--st-border-color, #8e9eb3);
+    background-color: var(--st-background-color, transparent);
+    color: inherit;
+    border-radius: 0.4rem;
+    padding: 0.3rem 0.65rem;
+    cursor: pointer;
+}
+
+.network-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem 1rem;
+    color: var(--st-text-color, inherit);
+    font-size: 0.825rem;
+    list-style: none;
+    padding: 0;
+    margin: 0 0 1rem;
+}
+
+.network-legend span {
+    display: inline-block;
+    width: 0.7rem;
+    height: 0.7rem;
+    border-radius: 50%;
+    margin-right: 0.35rem;
+}
