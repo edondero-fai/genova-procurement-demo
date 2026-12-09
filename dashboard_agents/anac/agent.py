@@ -2,6 +2,7 @@
 
 import json
 import logging
+from dataclasses import replace
 from pathlib import Path
 from time import monotonic
 from typing import Literal
@@ -31,7 +32,7 @@ def run_turn(client: OpenAI, prompt: str, data: AnacData, scope: Scope, current:
     items = [{"role": "user", "content": json.dumps({
         "request": prompt, "layout": current.context(), "active_sidebar_dimensions": list(scope),
     }, ensure_ascii=False)}]
-    staged = Layout(current.charts.copy(), current.network_measure, current.last_edited)
+    staged = replace(current, charts=current.charts.copy())
     queries: dict[str, tuple[Query, Aggregate]] = {}
     errors: dict[str, str] = {}
     input_tokens = output_tokens = 0

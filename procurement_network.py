@@ -2,10 +2,46 @@
 
 from collections import Counter, defaultdict
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from decimal import Decimal
 from math import cos, pi, sin, sqrt, tau
+from typing import Literal
 
 from procurement import ProcurementLot
+
+AwardeeLinks = Literal["all", "category_only", "none"]
+NetworkEntity = Literal["awardee", "category", "cost_center"]
+
+
+@dataclass(frozen=True)
+class NetworkFocus:
+    kind: NetworkEntity
+    key: str
+    mode: Literal["filter", "highlight"]
+
+
+@dataclass(frozen=True)
+class NetworkView:
+    show_cost_centers: bool = False
+    focus: NetworkFocus | None = None
+    awardee_links: AwardeeLinks = "all"
+
+
+@dataclass(frozen=True)
+class NetworkDetails:
+    view: NetworkView
+    lots: Sequence[ProcurementLot]
+    links: dict[str, set[str]]
+    awardee: str | None
+    periods: Sequence[tuple[int, int]]
+
+
+def focus_lots(
+    lots: Sequence[ProcurementLot], links: dict[str, set[str]], focus: NetworkFocus,
+) -> list[ProcurementLot]:
+    if focus.kind == "awardee":
+        return [lot for lot in lots if focus.key in links.get(lot.cig, ())]
+    return [lot for lot in lots if getattr(lot, focus.kind) == focus.key]
 
 
 def publication_quarter(lot: ProcurementLot) -> tuple[int, int]:
@@ -65,6 +101,8 @@ def network_data(
     names: dict[str, str],
     amount_label: str,
     snapshots: Sequence[tuple[str, list[dict], Counter[tuple[str, str]], dict[str, int]]] = (),
+    *,
+    details: NetworkDetails | None = None,
 ) -> dict:
     # Each supplier appears once, near the category where it won the most lots.
     supplier_totals: Counter[str] = Counter()
@@ -133,7 +171,74 @@ def network_data(
             "suppliers": [wins_by_supplier[supplier] for supplier in supplier_indices],
             "edges": [period_counts[key] for key in counts],
         })
-    return {
+    graph = {
         "categories": category_marks, "suppliers": supplier_nodes, "edges": edges,
         "amountLabel": amount_label, "timeline": timeline,
     }
+    if details:
+        add_network_details(graph, details, category_positions, supplier_indices)
+    return graph
+
+
+def add_network_details(
+    graph: dict, details: NetworkDetails, categories: dict[str, int], suppliers: dict[str, int],
+) -> None:
+    if details.view.awardee_links == "none":
+        graph["edges"] = []
+        for frame in graph["timeline"]:
+            frame["edges"] = []
+
+    centers = sorted({lot.cost_center for lot in details.lots if lot.cost_center.strip()}, key=str.casefold)
+    center_indices = {name: index for index, name in enumerate(centers)} if details.view.show_cost_centers else {}
+    focus = details.view.focus
+    if focus and focus.mode == "highlight":
+        kind, indices = {
+            "awardee": ("supplier", suppliers),
+            "category": ("category", categories),
+            "cost_center": ("center", center_indices),
+        }[focus.kind]
+        if focus.key in indices:
+            graph["focus"] = {"kind": kind, "index": indices[focus.key]}
+    if not center_indices:
+        return
+
+    center_counts: Counter[int] = Counter()
+    edge_counts: Counter[tuple[int, str, int]] = Counter()
+    quarter_centers: dict[tuple[int, int], Counter[int]] = defaultdict(Counter)
+    quarter_edges: dict[tuple[int, int], Counter[tuple[int, str, int]]] = defaultdict(Counter)
+    for lot in {lot.cig: lot for lot in details.lots}.values():
+        if lot.cost_center not in center_indices:
+            continue
+        center = center_indices[lot.cost_center]
+        period = publication_quarter(lot)
+        center_counts[center] += 1
+        quarter_centers[period][center] += 1
+        targets = [("category", categories[lot.category])]
+        if details.view.awardee_links == "all":
+            targets.extend(
+                ("supplier", suppliers[provider]) for provider in sorted(details.links.get(lot.cig, ()))
+                if provider in suppliers and (details.awardee is None or provider == details.awardee)
+            )
+        for kind, target in targets:
+            key = center, kind, target
+            edge_counts[key] += 1
+            quarter_edges[period][key] += 1
+
+    max_lots = max(center_counts.values(), default=1)
+    nodes = []
+    for index, name in enumerate(centers):
+        angle = index * tau * 0.38196601125
+        radius = 0.13 + 0.35 * sqrt((index + 0.5) / len(centers))
+        nodes.append({
+            "name": name, "lots": center_counts[index], "area": 36 + 192 * center_counts[index] / max_lots,
+            "x": radius * cos(angle), "y": radius * sin(angle), "z": 0.19 * cos(angle * 2),
+        })
+    edge_keys = sorted(edge_counts)
+    graph["centers"] = nodes
+    graph["centerEdges"] = [
+        {"center": center, "kind": kind, "target": target, "lots": edge_counts[center, kind, target]}
+        for center, kind, target in edge_keys
+    ]
+    for frame, period in zip(graph["timeline"], details.periods, strict=True):
+        frame["centers"] = [quarter_centers[period][index] for index in range(len(centers))]
+        frame["centerEdges"] = [quarter_edges[period][key] for key in edge_keys]

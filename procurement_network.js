@@ -20,12 +20,13 @@ export default function ({ parentElement, data }) {
     const trendPlot = trend.querySelector("svg");
     const trendLabel = trend.querySelector("figcaption");
     const purchaseDetails = parentElement.querySelector(".network-purchase-details");
-    legend.setAttribute("aria-label", data.purchaseFrequency ? "Famiglie di acquisto" : "Categorie CPV");
+    legend.hidden = !data.purchaseFrequency;
     const periods = data.timeline;
     const maxAmount = Math.max(1, ...periods.flatMap(period =>
         period.categories.filter(Boolean).map(row => Math.abs(row.amount))));
     const maxWins = periods.reduce((maximum, period) => Math.max(maximum, ...period.suppliers), 1);
     const integer = new Intl.NumberFormat("it-IT");
+    const compactAmount = new Intl.NumberFormat("it-IT", { notation: "compact", maximumFractionDigits: 2 });
     scrubber.max = periods.length;
     const events = new AbortController();
     const on = (target, type, callback, options) =>
@@ -44,11 +45,13 @@ export default function ({ parentElement, data }) {
 
     const categories = data.categories.map((row, index) => {
         const color = colors[index % colors.length];
-        const item = document.createElement("li");
-        const swatch = document.createElement("span");
-        swatch.style.backgroundColor = color;
-        item.append(swatch, row.category);
-        legend.append(item);
+        if (data.purchaseFrequency) {
+            const item = document.createElement("li");
+            const swatch = document.createElement("span");
+            swatch.style.backgroundColor = color;
+            item.append(swatch, row.category);
+            legend.append(item);
+        }
         return {
             ...row,
             categoryIndex: index,
@@ -65,14 +68,29 @@ export default function ({ parentElement, data }) {
             mark: element("circle", { fill: "#64748b", "data-supplier": index }, row.name),
         };
     });
-    const nodes = [...suppliers, ...categories];
+    const centers = (data.centers ?? []).map((row, index) => {
+        return {
+            ...row,
+            centerIndex: index,
+            mark: element("circle", { fill: "#7551b5", "data-center": index }, row.name),
+        };
+    });
+    const nodes = [...suppliers, ...centers, ...categories];
     const edges = data.edges.map(({ category, supplier, wins }) => ({
-        category,
-        supplier,
-        wins,
+        source: categories[category],
+        target: suppliers[supplier],
+        lots: wins,
         mark: element("line", { class: "network-link" }, categories[category].category),
     }));
-    graph.replaceChildren(...edges.map(edge => edge.mark), ...nodes.map(node => node.mark));
+    const centerEdges = (data.centerEdges ?? []).map(({ center, kind, target, lots }) => ({
+        source: centers[center],
+        target: (kind === "category" ? categories : suppliers)[target],
+        lots,
+        mark: element("line", { class: "network-link network-center-link" }, centers[center].name),
+    }));
+    const allEdges = [...edges, ...centerEdges];
+    const focused = data.focus && { center: centers, category: categories, supplier: suppliers }[data.focus.kind][data.focus.index];
+    graph.replaceChildren(...allEdges.map(edge => edge.mark), ...nodes.map(node => node.mark));
 
     let yaw = 0, pitch = 0, zoom = 1, panX = 0, panY = 0;
     let drag = null, frame = 0, highlighted = null, selected = null;
@@ -115,9 +133,15 @@ export default function ({ parentElement, data }) {
         if (trend.hidden) return;
 
         const category = selected.categoryIndex;
-        const label = category === undefined ? "Lotti aggiudicati per trimestre" : data.amountLabel;
+        const center = selected.centerIndex;
+        const label = center !== undefined ? "Lotti pubblicati per trimestre"
+            : category === undefined ? "Lotti aggiudicati per trimestre" : data.amountLabel;
         trendLabel.textContent = label;
         const series = periods.map(period => {
+            if (center !== undefined) {
+                const lots = period.centers[center];
+                return { value: lots, text: integer.format(lots) };
+            }
             if (category === undefined) {
                 const wins = period.suppliers[selected.supplierIndex];
                 return period.coverage.linked || (data.purchaseFrequency && !period.coverage.lots)
@@ -128,11 +152,45 @@ export default function ({ parentElement, data }) {
             return row?.reported ? { value: row.amount, text: row.amount_label } : null;
         });
         const values = series.filter(Boolean).map(point => point.value);
-        const low = Math.min(0, ...values), high = Math.max(0, ...values);
-        const range = high - low || 1;
-        const x = index => 10 + index * 400 / Math.max(1, periods.length - 1);
+        const minimum = Math.min(0, ...values), maximum = Math.max(0, ...values);
+        const monetary = category !== undefined && !data.purchaseFrequency;
+        const rawStep = (maximum - minimum) / 3 || 1;
+        const magnitude = 10 ** Math.floor(Math.log10(rawStep));
+        const step = Math.max(monetary ? 0.01 : 1, [1, 2, 5, 10].find(value => value >= rawStep / magnitude) * magnitude);
+        const lowTick = Math.floor(minimum / step);
+        const highTick = Math.ceil(maximum / step) || (lowTick === 0 ? 1 : 0);
+        const left = 64, right = 460, top = 23, bottom = 115;
+        const x = index => periods.length === 1 ? (left + right) / 2 : left + index * (right - left) / (periods.length - 1);
+        const y = value => bottom - (value / step - lowTick) * (bottom - top) / (highTick - lowTick);
+        const axisText = (text, x, y, anchor = "middle", className = "trend-tick") => {
+            const node = element("text", { x, y, "text-anchor": anchor, class: className });
+            node.textContent = text;
+            return node;
+        };
+        const axes = [
+            element("path", { d: `M${left},${top}V${bottom}H${right}`, class: "trend-axis" }),
+            axisText(monetary ? "Importo (€)" : data.purchaseFrequency ? "Acquisti" : "Lotti", left, 13, "start", "trend-axis-title"),
+            axisText(data.purchaseFrequency ? "Trimestre della serie" : "Trimestre di pubblicazione",
+                (left + right) / 2, 151, "middle", "trend-axis-title"),
+        ];
+        for (let tick = lowTick; tick <= highTick; tick += 1) {
+            const value = tick * step;
+            axes.push(
+                element("line", { x1: left, y1: y(value), x2: right, y2: y(value),
+                    class: tick === 0 ? "trend-axis" : "trend-grid" }),
+                axisText((monetary ? compactAmount : integer).format(value), left - 7, y(value) + 4, "end"),
+            );
+        }
+        const tickCount = Math.min(5, periods.length);
+        for (let tick = 0; tick < tickCount; tick += 1) {
+            const index = Math.round(tick * (periods.length - 1) / Math.max(1, tickCount - 1));
+            axes.push(
+                element("line", { x1: x(index), y1: bottom, x2: x(index), y2: bottom + 4, class: "trend-axis" }),
+                axisText(periods[index].label, x(index), 132, index === periods.length - 1 && index > 0 ? "end" : "middle"),
+            );
+        }
         const points = series.map((point, index) => point && ({
-            ...point, x: x(index), y: 70 - (point.value - low) * 60 / range,
+            ...point, x: x(index), y: y(point.value),
         }));
         const path = points.map((point, index) => point
             ? `${points[index - 1] ? "L" : "M"}${point.x},${point.y}` : "").join(" ");
@@ -140,7 +198,8 @@ export default function ({ parentElement, data }) {
             (point, index) => `${periods[index].label}: ${point?.text ?? "dato non disponibile"}`,
         ).join("; ")}`);
         trendPlot.replaceChildren(
-            ...(quarter ? [element("line", { x1: x(quarter - 1), y1: 5, x2: x(quarter - 1), y2: 75,
+            ...axes,
+            ...(quarter ? [element("line", { x1: x(quarter - 1), y1: top, x2: x(quarter - 1), y2: bottom,
                 class: "trend-quarter" })] : []),
             element("path", { d: path, class: "trend-line" }),
             ...points.flatMap((point, index) => point ? [element("circle", {
@@ -189,12 +248,23 @@ export default function ({ parentElement, data }) {
             node.summary = `${node.name} · ${label}`;
             node.mark.firstChild.textContent = node.summary;
         }
-        for (const [edgeIndex, edge] of edges.entries()) {
-            const wins = period ? period.edges[edgeIndex] : edge.wins;
-            edge.mark.style.display = wins ? "" : "none";
-            edge.mark.firstChild.textContent = `${categories[edge.category].category} · ${suppliers[edge.supplier].name}\nLotti collegati: ${wins}`;
+        for (const node of centers) {
+            const lots = period ? period.centers[node.centerIndex] : node.lots;
+            node.visible = lots > 0;
+            node.mark.style.display = node.visible ? "" : "none";
+            const area = 36 + (node.area - 36) * lots / node.lots;
+            node.mark.setAttribute("r", Math.sqrt(area / Math.PI));
+            node.summary = `${node.name} · Lotti pubblicati: ${integer.format(lots)}`;
+            node.mark.firstChild.textContent = node.summary;
         }
-        highlight();
+        for (const [index, edge] of allEdges.entries()) {
+            const counts = index < edges.length ? period?.edges : period?.centerEdges;
+            const lots = counts ? counts[index < edges.length ? index : index - edges.length] : edge.lots;
+            edge.visible = lots > 0;
+            edge.mark.style.display = edge.visible ? "" : "none";
+            edge.mark.firstChild.textContent = `${edge.source.name ?? edge.source.category} · ${edge.target.name ?? edge.target.category}\nLotti collegati: ${integer.format(lots)}`;
+        }
+        highlight(selected, true);
         showTrend();
     }
 
@@ -243,11 +313,11 @@ export default function ({ parentElement, data }) {
         }
 
         nodes.forEach(project);
-        for (const { category, supplier, mark } of edges) {
-            mark.setAttribute("x1", categories[category].screenX);
-            mark.setAttribute("y1", categories[category].screenY);
-            mark.setAttribute("x2", suppliers[supplier].screenX);
-            mark.setAttribute("y2", suppliers[supplier].screenY);
+        for (const { source, target, mark } of allEdges) {
+            mark.setAttribute("x1", source.screenX);
+            mark.setAttribute("y1", source.screenY);
+            mark.setAttribute("x2", target.screenX);
+            mark.setAttribute("y2", target.screenY);
         }
         degrees.textContent = `${rotation.value}°`;
     }
@@ -257,9 +327,10 @@ export default function ({ parentElement, data }) {
     }
 
     function hitTest(event) {
-        const { category, supplier } = event.target.dataset ?? {};
+        const { category, supplier, center } = event.target.dataset ?? {};
         if (category !== undefined) return categories[category];
         if (supplier !== undefined) return suppliers[supplier];
+        if (center !== undefined) return centers[center];
         // Most one-lot suppliers have a tiny visible radius. Allow a 6px hit target.
         const bounds = graph.getBoundingClientRect();
         const x = event.clientX - bounds.left;
@@ -276,12 +347,27 @@ export default function ({ parentElement, data }) {
         return closest;
     }
 
-    function highlight(node = selected) {
-        if (node === highlighted) return;
+    function highlight(node = selected, refresh = false) {
+        if (!refresh && node === highlighted) return;
         highlighted = node;
-        for (const edge of edges) {
-            edge.mark.classList.toggle("highlighted", edge.category === node?.categoryIndex
-                || edge.supplier === node?.supplierIndex);
+        const activeFocus = focused?.visible ? focused : null;
+        const related = new Set([activeFocus, node]);
+        for (const { source, target, mark, visible } of allEdges) {
+            const connected = source === activeFocus || target === activeFocus;
+            const hovered = source === node || target === node;
+            mark.classList.toggle("highlighted", hovered);
+            mark.classList.toggle("network-focused-link", connected);
+            mark.classList.toggle("network-muted", Boolean(activeFocus) && !connected && !hovered);
+            if (visible && (connected || hovered)) {
+                related.add(source);
+                related.add(target);
+            }
+        }
+        if (focused) {
+            for (const candidate of nodes) {
+                candidate.mark.classList.toggle("network-muted", Boolean(activeFocus) && !related.has(candidate));
+                candidate.mark.classList.toggle("network-focus-node", candidate === activeFocus);
+            }
         }
     }
 

@@ -23,6 +23,26 @@
     stroke-width: 1.5;
 }
 
+.network-center-link {
+    stroke: #7551b5;
+    stroke-opacity: 0.26;
+}
+
+.network-link.network-focused-link {
+    stroke: #007f87;
+    stroke-opacity: 0.95;
+    stroke-width: 2;
+}
+
+.network-focus-node {
+    stroke: #007f87;
+    stroke-width: 3;
+}
+
+.network-muted {
+    opacity: 0.18;
+}
+
 .selected-node {
     stroke: #bf6510;
     stroke-width: 2;
@@ -62,7 +82,28 @@
 
 .network-trend svg {
     display: block;
-    width: min(100%, 28rem);
+    width: min(100%, 32rem);
+}
+
+.trend-axis,
+.trend-grid {
+    fill: none;
+    stroke: var(--st-text-color, #475569);
+    stroke-opacity: 0.55;
+}
+
+.trend-grid {
+    stroke-opacity: 0.16;
+}
+
+.trend-tick,
+.trend-axis-title {
+    fill: var(--st-text-color, #475569);
+    font-size: 11px;
+}
+
+.trend-axis-title {
+    font-weight: 600;
 }
 
 .trend-line {
@@ -103,7 +144,7 @@
     cursor: pointer;
 }
 
-.network-legend {
+.network-legend:not([hidden]) {
     display: flex;
     flex-wrap: wrap;
     gap: 0.35rem 1rem;

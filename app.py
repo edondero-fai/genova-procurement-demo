@@ -29,9 +29,12 @@ from anac_queries import (
 from pilot import PILOT_FILES, PilotLot, purchase_network, read_pilot
 from procurement import ProcurementLot, read_awardees, read_procurement, supply_lot_comparisons, winning_pairs
 from procurement_network import (
+    NetworkDetails,
+    NetworkView,
     awardee_counts,
     category_amounts,
     coverage,
+    focus_lots,
     network_data,
     publication_quarter,
     quarter_range,
@@ -150,10 +153,10 @@ def procurement_component():
         <p class="network-selection" role="status" hidden></p>
         <figure class="network-trend" hidden>
             <figcaption></figcaption>
-            <svg viewBox="0 0 420 80" role="img"></svg>
+            <svg viewBox="0 0 480 156" role="img"></svg>
         </figure>
         <div class="network-purchase-details" hidden></div>
-        <ul class="network-legend" aria-label="Categorie CPV"></ul>
+        <ul class="network-legend" aria-label="Famiglie di acquisto" hidden></ul>
         """,
         css=(ROOT / "procurement_network.css").read_text(encoding="utf-8"),
         js=(ROOT / "procurement_network.js").read_text(encoding="utf-8"),
@@ -163,13 +166,34 @@ def procurement_component():
 def show_procurement_chart(
     lots: Sequence[ProcurementLot], counts: Counter[tuple[str, str]], names: dict[str, str], measure: str,
     links: dict[str, set[str]], awardee: str | None, periods: Sequence[tuple[int, int]], last_publication: str,
+    view: NetworkView,
 ) -> None:
-    st.subheader("Rete di categorie e aggiudicatari")
+    st.subheader("Rete di categorie, centri di costo e aggiudicatari" if view.show_cost_centers
+                 else "Rete di categorie e aggiudicatari")
+    focus = view.focus
+    if focus:
+        label = names.get(focus.key, "Aggiudicatario") if focus.kind == "awardee" else focus.key
+        st.caption(f"{'Filtro della rete' if focus.mode == 'filter' else 'In evidenza'} · {label}")
+        if focus.mode == "filter":
+            lots = focus_lots(lots, links, focus)
+            if not lots or (focus.kind == "awardee" and awardee not in (None, focus.key)):
+                st.info("Nessun lotto nella rete per il focus e i filtri attuali.")
+                return
+            if focus.kind == "awardee":
+                awardee = focus.key
+            counts = awardee_counts(lots, links, awardee)
     st.caption(
         "Le bolle colorate rappresentano le categorie e quelle scure gli aggiudicatari. "
         "L’area delle bolle degli aggiudicatari indica quanti lotti (CIG) hanno vinto. "
         "Clicca su una bolla per selezionarla. Trascina per ruotare o inclinare la rete."
     )
+    if view.show_cost_centers:
+        st.caption("Le bolle viola rappresentano i centri di costo. La dimensione indica il numero di lotti. "
+                   "I collegamenti con categorie e aggiudicatari si basano sui lotti in comune.")
+    if view.awardee_links == "none":
+        st.caption("Collegamenti agli aggiudicatari nascosti.")
+    elif view.awardee_links == "category_only" and view.show_cost_centers:
+        st.caption("Collegamenti diretti tra centri di costo e aggiudicatari nascosti.")
     groups: dict[tuple[int, int], list[ProcurementLot]] = defaultdict(list)
     for lot in lots:
         groups[publication_quarter(lot)].append(lot)
@@ -181,7 +205,12 @@ def show_procurement_chart(
         for year, quarter in periods
     ]
     categories = category_amounts(lots, measure, euro)
-    graph = network_data(categories, counts, names, ANAC_MEASURES[measure], snapshots)
+    graph = network_data(
+        categories, counts, names, ANAC_MEASURES[measure], snapshots,
+        details=NetworkDetails(view, lots, links, awardee, periods) if view != NetworkView() else None,
+    )
+    if focus and focus.mode == "highlight" and "focus" not in graph:
+        st.info("Il nodo in evidenza non è presente con i filtri attuali.")
     graph["coverage"] = coverage(lots, links)
     procurement_component()(data=graph, key="anac_network")
     st.caption(
@@ -245,7 +274,9 @@ def show_anac_assistant(data: AnacData, scope: AnacScope) -> AnacLayout:
                 st.warning("L’assistente ANAC ha restituito una risposta non valida. Riformula la richiesta.")
             except (OpenAIError, OSError):
                 st.error("Assistente ANAC non disponibile. Controlla la configurazione e riprova.")
-    if (layout.charts or layout.network_measure) and st.button("Ripristina dashboard ANAC", key="anac_reset"):
+    if (layout.charts or layout.network_measure or layout.network_view != NetworkView()) and st.button(
+        "Ripristina dashboard ANAC", key="anac_reset",
+    ):
         st.session_state.pop("anac_layout", None)
         return AnacLayout()
     return layout
@@ -446,7 +477,10 @@ def show_procurement() -> None:
     if NETWORK in layout.charts:
         show_anac_aggregate(NETWORK, layout.charts[NETWORK], data, scope)
     else:
-        show_procurement_chart(lots, counts, names, layout.network_measure or measure, links, awardee, periods, last_publication)
+        show_procurement_chart(
+            lots, counts, names, layout.network_measure or measure, links, awardee, periods,
+            last_publication, layout.network_view,
+        )
     for chart_id, spec in layout.charts.items():
         if chart_id != NETWORK:
             show_anac_aggregate(chart_id, spec, data, scope)

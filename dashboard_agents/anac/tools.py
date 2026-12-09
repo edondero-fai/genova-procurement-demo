@@ -3,7 +3,10 @@
 from dataclasses import dataclass, field
 from typing import Literal
 
-from anac_queries import Aggregate, AnacData, ChartKind, Query, QueryError, Scope, TIME, ToolInput, aggregate_anac
+from anac_queries import (
+    Aggregate, AnacData, ChartKind, Query, QueryError, Scope, TIME, ToolInput, aggregate_anac, resolve_value,
+)
+from procurement_network import AwardeeLinks, NetworkEntity, NetworkFocus, NetworkView
 
 NETWORK = "rete"
 MAX_CHARTS = 6
@@ -19,15 +22,30 @@ class SetNetwork(ToolInput):
     measure: Literal["lot_amount", "award_amount"] | None
 
 
+class FocusRequest(ToolInput):
+    kind: NetworkEntity | None
+    name: str | None
+    mode: Literal["filter", "highlight"]
+
+
+class UpdateNetwork(ToolInput):
+    show_cost_centers: bool | None
+    awardee_links: AwardeeLinks | None
+    focus: FocusRequest | None
+    clear_focus: bool
+
+
 TOOL_MODELS = {
     "query_anac": Query,
     "apply_chart": ApplyChart,
     "set_network": SetNetwork,
+    "update_network": UpdateNetwork,
 }
 TOOL_DESCRIPTIONS = {
     "query_anac": "Run an aggregate locally. Returns only a query ID and result shape.",
     "apply_chart": "Add a chart (null chart_id) or update an existing chart or rete. Null query_id reuses its query.",
     "set_network": "Restore rete. Null measure uses the sidebar measure, otherwise override the network measure.",
+    "update_network": "Edit network bubbles and link visibility, or filter/highlight a cost centre, CPV category, or awardee. Null fields keep the current setting. Null focus kind and name reuse the current target.",
 }
 TOOLS = [
     {"type": "function", "name": name, "description": TOOL_DESCRIPTIONS[name],
@@ -47,6 +65,7 @@ class Layout:
     charts: dict[str, ChartSpec] = field(default_factory=dict)
     network_measure: Literal["lot_amount", "award_amount"] | None = None
     last_edited: str | None = None
+    network_view: NetworkView = NetworkView()
 
     def context(self) -> dict:
         return {
@@ -57,7 +76,42 @@ class Layout:
             ],
             "network_slot": NETWORK,
             "network_measure_override": self.network_measure,
+            "network_cost_centers": self.network_view.show_cost_centers,
+            "network_awardee_links": self.network_view.awardee_links,
+            "network_focus": (
+                {"kind": self.network_view.focus.kind, "mode": self.network_view.focus.mode}
+                if self.network_view.focus else None
+            ),
         }
+
+
+def update_network_view(request: UpdateNetwork, current: NetworkView, data: AnacData, scope: Scope) -> NetworkView:
+    show_centers = current.show_cost_centers if request.show_cost_centers is None else request.show_cost_centers
+    focus = None if request.clear_focus else current.focus
+    if target := request.focus:
+        if request.clear_focus:
+            raise QueryError("Scegli se impostare o rimuovere il focus.")
+        if target.kind is None and target.name is None and focus:
+            focus = NetworkFocus(focus.kind, focus.key, target.mode)
+        elif target.kind is not None and target.name is not None:
+            scope_lots = data.select(data.year_scope(scope), scope)
+            if target.kind == "awardee":
+                labels = {
+                    provider: data.names[provider] for lot in scope_lots for provider in data.links.get(lot.cig, ())
+                    if not scope.get("awardee") or provider in scope["awardee"]
+                }
+            else:
+                labels = {value: value for lot in scope_lots if (value := getattr(lot, target.kind)).strip()}
+            focus = NetworkFocus(target.kind, resolve_value(target.name, labels, target.kind), target.mode)
+        else:
+            raise QueryError("Indica il nome di un centro di costo, una categoria CPV o un aggiudicatario nella rete.")
+        if focus.kind == "cost_center":
+            if request.show_cost_centers is False:
+                raise QueryError("Per mettere a fuoco un centro di costo servono le bolle dei centri.")
+            show_centers = True
+    elif not show_centers and focus and focus.kind == "cost_center":
+        focus = None
+    return NetworkView(show_centers, focus, request.awardee_links or current.awardee_links)
 
 
 def chart_shape(query: Query, kind: ChartKind, cardinalities: list[int]) -> None:
@@ -115,6 +169,11 @@ def execute_tool(
         staged.charts[chart_id] = ChartSpec(arguments.kind, query)
         staged.last_edited = chart_id
         tool_result = {"status": "ok", "chart_id": chart_id}
+    elif isinstance(arguments, UpdateNetwork):
+        staged.network_view = update_network_view(arguments, staged.network_view, data, scope)
+        staged.charts.pop(NETWORK, None)
+        staged.last_edited = NETWORK
+        tool_result = {"status": "ok", "chart_id": NETWORK}
     else:
         staged.charts.pop(NETWORK, None)
         staged.network_measure = arguments.measure

@@ -11,6 +11,7 @@ from streamlit.testing.v1 import AppTest
 
 from anac_queries import AnacData, Query, QueryError, aggregate_anac, trend_rows
 from procurement import ProcurementLot
+from procurement_network import NetworkDetails, NetworkFocus, NetworkView, awardee_counts, category_amounts, network_data
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -83,6 +84,38 @@ class AnacAssistantTests(unittest.TestCase):
         self.assertEqual(len(app.get("bidi_component")), 1)
         self.assertFalse(app.exception, list(app.exception))
 
+    def test_network_center_links_are_based_on_shared_lots(self):
+        alfa = lot("A", "2025-01-03", "Centro Alfa", "100")
+        beta = lot("B", "2025-07-12", "Centro Beta", "200")
+        lots = [alfa, beta]
+        links = {"A": {"123"}, "B": {"456"}}
+        names = {"123": "Fornitore A", "456": "Fornitore B"}
+        measure = "lot_amount"
+        def build_graph(awardee_links="all"):
+            return network_data(
+                category_amounts(lots, measure, str), awardee_counts(lots, links, None), names, measure,
+                [("T1", category_amounts([alfa], measure, str), awardee_counts([alfa], links, None), {})],
+                details=NetworkDetails(NetworkView(True, NetworkFocus("awardee", "123", "highlight"), awardee_links),
+                                       lots, links, None, [(2025, 1)]),
+            )
+
+        graph = build_graph()
+        supplier_edges = [
+            (graph["centers"][edge["center"]]["name"], graph["suppliers"][edge["target"]]["name"],
+             graph["timeline"][0]["centerEdges"][index])
+            for index, edge in enumerate(graph["centerEdges"]) if edge["kind"] == "supplier"
+        ]
+        self.assertEqual(supplier_edges, [("Centro Alfa", "Fornitore A", 1), ("Centro Beta", "Fornitore B", 0)])
+        self.assertEqual(graph["suppliers"][graph["focus"]["index"]]["name"], "Fornitore A")
+        for mode, expected_edges in (("category_only", graph["edges"]), ("none", [])):
+            with self.subTest(mode=mode):
+                reduced = build_graph(mode)
+                self.assertEqual(reduced["suppliers"], graph["suppliers"])
+                self.assertEqual(reduced["edges"], expected_edges)
+                self.assertEqual([edge["kind"] for edge in reduced["centerEdges"]], ["category", "category"])
+                self.assertEqual(reduced["timeline"][0]["centerEdges"], [1, 0])
+                self.assertEqual(len(reduced["timeline"][0]["edges"]), len(expected_edges))
+
     def test_demo_tool_cycle_and_atomic_failure(self):
         ranking = {"metric": "lot_amount", "group_by": ["cost_center"],
                    "filters": [{"dimension": "year", "values": ["2025"]}], "top_n": 5}
@@ -100,6 +133,29 @@ class AnacAssistantTests(unittest.TestCase):
             final(),
             tool("set_network", {"measure": "lot_amount"}, "failed"),
             None,
+            tool("update_network", {
+                "show_cost_centers": None, "clear_focus": False, "awardee_links": None,
+                "focus": {"kind": "cost_center", "mode": "highlight", "name": "Direzione di Area Politiche Culturali"},
+            }, "highlight"),
+            final(),
+            tool("update_network", {
+                "show_cost_centers": None, "clear_focus": False, "awardee_links": "category_only", "focus": None,
+            }, "declutter"),
+            final(),
+            tool("update_network", {
+                "show_cost_centers": None, "clear_focus": False, "awardee_links": None,
+                "focus": {"kind": None, "mode": "filter", "name": None},
+            }, "filter"),
+            final(),
+            tool("update_network", {
+                "show_cost_centers": None, "clear_focus": False, "awardee_links": None,
+                "focus": {"kind": "category", "mode": "filter", "name": "Cultura e sport"},
+            }, "category"),
+            final(),
+            tool("update_network", {
+                "show_cost_centers": None, "clear_focus": True, "awardee_links": None, "focus": None,
+            }, "clear"),
+            final(),
         ])
         requests = []
 
@@ -150,6 +206,33 @@ class AnacAssistantTests(unittest.TestCase):
             submit("Passa al valore dei lotti")
             self.assertTrue(any("non disponibile" in item.value for item in app.error))
             self.assertEqual(app.session_state.anac_layout.network_measure, "award_amount")
+            submit("Evidenzia la Direzione di Area Politiche Culturali")
+            graph = json.loads(app.get("bidi_component")[0].proto.json)
+            self.assertGreater(len(graph["centers"]), 1)
+            self.assertEqual(graph["focus"]["kind"], "center")
+            self.assertEqual(graph["centers"][graph["focus"]["index"]]["name"], "DIREZIONE DI AREA POLITICHE CULTURALI")
+            total_lots = app.metric[0].value
+            submit("Nascondi i collegamenti diretti agli aggiudicatari")
+            reduced = json.loads(app.get("bidi_component")[0].proto.json)
+            self.assertEqual(reduced["focus"], graph["focus"])
+            self.assertEqual(reduced["edges"], graph["edges"])
+            self.assertTrue(all(edge["kind"] == "category" for edge in reduced["centerEdges"]))
+            submit("Filtra la rete su quel centro")
+            graph = json.loads(app.get("bidi_component")[0].proto.json)
+            self.assertEqual([row["name"] for row in graph["centers"]], ["DIREZIONE DI AREA POLITICHE CULTURALI"])
+            self.assertGreater(len(graph["centerEdges"]), 0)
+            self.assertTrue(all(edge["kind"] == "category" for edge in graph["centerEdges"]))
+            self.assertEqual(app.metric[0].value, total_lots)
+            self.assertIsNone(app.sidebar.selectbox(key="anac_center").value)
+            submit("Filtra invece la rete su Cultura e sport")
+            graph = json.loads(app.get("bidi_component")[0].proto.json)
+            self.assertEqual([row["category"] for row in graph["categories"]], ["Cultura e sport"])
+            self.assertGreater(len(graph["centers"]), 1)
+            self.assertEqual(app.metric[0].value, total_lots)
+            self.assertEqual(app.sidebar.multiselect(key="anac_category").value, [])
+            submit("Rimuovi il filtro della rete")
+            graph = json.loads(app.get("bidi_component")[0].proto.json)
+            self.assertGreater(len(graph["categories"]), 1)
             app.button(key="anac_reset").click().run()
             self.assertNotIn("anac_layout", app.session_state)
             self.assertEqual(len(app.get("bidi_component")), 1)
