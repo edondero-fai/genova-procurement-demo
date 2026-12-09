@@ -85,6 +85,10 @@
     width: min(100%, 32rem);
 }
 
+.network-trend svg[hidden] {
+    display: none;
+}
+
 .trend-axis,
 .trend-grid {
     fill: none;
@@ -114,6 +118,30 @@
 
 .trend-point {
     fill: var(--st-text-color, #475569);
+}
+
+.trend-value {
+    --series-color: #b86e26;
+}
+
+.trend-count {
+    --series-color: #3780b9;
+}
+
+.trend-line:is(.trend-value, .trend-count) {
+    stroke: var(--series-color);
+    stroke-width: 2;
+}
+
+.trend-bar,
+.trend-point:is(.trend-value, .trend-count),
+.trend-tick:is(.trend-value, .trend-count),
+.trend-axis-title:is(.trend-value, .trend-count) {
+    fill: var(--series-color);
+}
+
+.trend-bar {
+    fill-opacity: 0.65;
 }
 
 .trend-quarter {

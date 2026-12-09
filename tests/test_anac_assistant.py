@@ -3,6 +3,7 @@ import os
 import unittest
 from decimal import Decimal
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import httpx
@@ -10,8 +11,12 @@ from openai import OpenAI
 from streamlit.testing.v1 import AppTest
 
 from anac_queries import AnacData, Query, QueryError, aggregate_anac, trend_rows
+from dashboard_agents.anac.tools import Layout, execute_tool
 from procurement import ProcurementLot
-from procurement_network import NetworkDetails, NetworkFocus, NetworkView, awardee_counts, category_amounts, network_data
+from procurement_network import (
+    NetworkDetails, NetworkFocus, NetworkSelection, NetworkView, awardee_counts, category_amounts,
+    detail_totals, network_data, selected_network_lots,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -156,6 +161,7 @@ class AnacAssistantTests(unittest.TestCase):
                 "show_cost_centers": None, "clear_focus": True, "awardee_links": None, "focus": None,
             }, "clear"),
             final(),
+            final(status="invalid"),
         ])
         requests = []
 
@@ -167,12 +173,24 @@ class AnacAssistantTests(unittest.TestCase):
             return httpx.Response(200, json={
                 "id": "resp_anac", "object": "response", "model": "gpt-6-luna",
                 "created_at": 1, "status": "completed", "output": [output],
+                "usage": {
+                    "input_tokens": 1000, "output_tokens": 80, "total_tokens": 1080,
+                    "input_tokens_details": {
+                        "cached_tokens": 400, "cache_write_tokens": 300,
+                        "cache_write_tokens_details": {"ttl_30m_tokens": 200, "ttl_12h_tokens": 100},
+                    },
+                    "output_tokens_details": {"reasoning_tokens": 0},
+                },
             })
 
         def make_client(**kwargs):
             return OpenAI(http_client=httpx.Client(transport=httpx.MockTransport(respond)), **kwargs)
 
-        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}), patch("openai.OpenAI", side_effect=make_client):
+        with (
+            TemporaryDirectory() as directory,
+            patch.dict(os.environ, {"OPENAI_API_KEY": "test-key", "ANAC_USAGE_DB": f"{directory}/usage.sqlite3"}),
+            patch("openai.OpenAI", side_effect=make_client),
+        ):
             app = AppTest.from_file(str(ROOT / "app.py"), default_timeout=20).run()
             app.sidebar.multiselect(key="anac_year").set_value([2026]).run()
 
@@ -181,7 +199,16 @@ class AnacAssistantTests(unittest.TestCase):
                 next(button for button in app.button if button.label == "Aggiorna vista").click().run()
                 self.assertFalse(app.exception, list(app.exception))
 
+            def usage_table():
+                return next(item.value for item in app.dataframe if "Costo stimato (USD)" in item.value)
+
             submit("Mostra i primi cinque centri di costo per valore dei lotti nel 2025")
+            first = usage_table().iloc[0]
+            self.assertEqual(first["Chiamate con consumi"], "3/3")
+            self.assertEqual(first["Token input"], 3000)
+            self.assertEqual(first["Token da cache"], 1200)
+            self.assertEqual(first["Token output"], 240)
+            self.assertAlmostEqual(first["Costo stimato (USD)"], 0.000372)
             self.assertEqual(len(app.get("vega_lite_chart")), 1)
             self.assertEqual(len(app.get("bidi_component")), 1)
             self.assertEqual(app.sidebar.multiselect(key="anac_year").value, [2026])
@@ -205,6 +232,10 @@ class AnacAssistantTests(unittest.TestCase):
             self.assertEqual(app.session_state.anac_layout.network_measure, "award_amount")
             submit("Passa al valore dei lotti")
             self.assertTrue(any("non disponibile" in item.value for item in app.error))
+            failed = usage_table().iloc[0]
+            self.assertEqual(failed["Chiamate con consumi"], "1/2")
+            self.assertEqual(failed["Esito"], "Interrotta")
+            self.assertAlmostEqual(failed["Costo stimato (USD)"], 0.000124)
             self.assertEqual(app.session_state.anac_layout.network_measure, "award_amount")
             submit("Evidenzia la Direzione di Area Politiche Culturali")
             graph = json.loads(app.get("bidi_component")[0].proto.json)
@@ -233,9 +264,17 @@ class AnacAssistantTests(unittest.TestCase):
             submit("Rimuovi il filtro della rete")
             graph = json.loads(app.get("bidi_component")[0].proto.json)
             self.assertGreater(len(graph["categories"]), 1)
+            submit("Verifica una risposta non valida")
+            invalid = usage_table().iloc[0]
+            self.assertEqual(invalid["Chiamate con consumi"], "1/1")
+            self.assertEqual(invalid["Esito"], "Interrotta")
             app.button(key="anac_reset").click().run()
             self.assertNotIn("anac_layout", app.session_state)
             self.assertEqual(len(app.get("bidi_component")), 1)
+            reopened = AppTest.from_file(str(ROOT / "app.py"), default_timeout=20).run()
+            self.assertEqual(len(next(item.value for item in reopened.dataframe
+                                      if "Costo stimato (USD)" in item.value)), 11)
+            self.assertTrue(any("$0,002728" in item.value for item in reopened.markdown))
 
         self.assertTrue(all(payload["model"] == "gpt-6-luna" and payload["store"] is False for payload in requests))
         statuses = [
@@ -250,6 +289,39 @@ class AnacAssistantTests(unittest.TestCase):
         for payload in requests:
             serialized = json.dumps(payload["input"], ensure_ascii=False)
             self.assertTrue(all(name not in serialized for name in ranking_names))
+
+    def test_selected_awardee_detail_edits_and_distinct_totals(self):
+        alfa = lot("A", "2025-01-03", "Centro Alfa", "100")
+        beta = lot("B", "2025-01-04", "Centro Beta", "300")
+        other = lot("C", "2025-01-05", "Centro Beta", "900")
+        links = {"A": {"123", "456"}, "B": {"123"}, "C": {"456"}}
+        data = AnacData([alfa, alfa, beta, other], [], links, {"123": "Fornitore A", "456": "Fornitore B"})
+        selection = NetworkSelection("awardee", "123")
+        layout = Layout()
+        arguments = {
+            "series": [{"metric": "lot_count", "kind": "bar"}, {"metric": "lot_amount", "kind": "line"}],
+            "from_quarter": "2025-T1", "through_quarter": "2025-T1",
+        }
+
+        def update(arguments, node=selection):
+            return execute_tool("update_network_detail", json.dumps(arguments), 1, data, {}, layout, {},
+                                node, [(2025, 1), (2025, 2)])
+
+        with self.assertRaisesRegex(QueryError, "Seleziona una bolla"):
+            update(arguments, None)
+        self.assertEqual(update(arguments), {"status": "ok", "chart_id": "dettaglio-rete"})
+        detail = layout.network_detail
+        self.assertTrue(detail.includes((2025, 1)))
+        self.assertFalse(detail.includes((2025, 2)))
+        with self.assertRaisesRegex(QueryError, "intervallo di trimestri"):
+            update({**arguments, "from_quarter": "2025-T2"})
+        self.assertIs(layout.network_detail, detail)
+        self.assertEqual(layout.context(selection)["network_detail_selection"], "awardee")
+        self.assertNotIn(selection.key, json.dumps(layout.context(selection)))
+        selected = selected_network_lots(data.modern, links, None, layout.network_view, selection)
+        self.assertEqual(detail_totals(selected), {(2025, 1): {"lot_count": 2, "lot_amount": Decimal(400)}})
+        update({**arguments, "series": []})
+        self.assertIsNone(layout.network_detail)
 
 
 if __name__ == "__main__":

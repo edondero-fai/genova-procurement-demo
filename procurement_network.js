@@ -4,8 +4,9 @@ const colors = [
 ];
 const namespace = "http://www.w3.org/2000/svg";
 const radians = Math.PI / 180;
+const viewKey = Symbol.for("genova.anac.networkView");
 
-export default function ({ parentElement, data }) {
+export default function ({ parentElement, data, setStateValue }) {
     const graph = parentElement.querySelector("svg");
     const legend = parentElement.querySelector(".network-legend");
     const rotation = parentElement.querySelector(".network-controls input");
@@ -27,6 +28,7 @@ export default function ({ parentElement, data }) {
     const maxWins = periods.reduce((maximum, period) => Math.max(maximum, ...period.suppliers), 1);
     const integer = new Intl.NumberFormat("it-IT");
     const compactAmount = new Intl.NumberFormat("it-IT", { notation: "compact", maximumFractionDigits: 2 });
+    const euro = new Intl.NumberFormat("it-IT", { style: "currency", currency: "EUR" });
     scrubber.max = periods.length;
     const events = new AbortController();
     const on = (target, type, callback, options) =>
@@ -55,6 +57,7 @@ export default function ({ parentElement, data }) {
         return {
             ...row,
             categoryIndex: index,
+            selection: { kind: "category", key: row.category },
             color,
             mark: element("circle", {
                 "stroke-width": 1, "data-category": index,
@@ -65,6 +68,7 @@ export default function ({ parentElement, data }) {
         return {
             ...row,
             supplierIndex: index,
+            selection: { kind: "awardee", key: row.key },
             mark: element("circle", { fill: "#64748b", "data-supplier": index }, row.name),
         };
     });
@@ -72,6 +76,7 @@ export default function ({ parentElement, data }) {
         return {
             ...row,
             centerIndex: index,
+            selection: { kind: "cost_center", key: row.name },
             mark: element("circle", { fill: "#7551b5", "data-center": index }, row.name),
         };
     });
@@ -92,7 +97,12 @@ export default function ({ parentElement, data }) {
     const focused = data.focus && { center: centers, category: categories, supplier: suppliers }[data.focus.kind][data.focus.index];
     graph.replaceChildren(...allEdges.map(edge => edge.mark), ...nodes.map(node => node.mark));
 
-    let yaw = 0, pitch = 0, zoom = 1, panX = 0, panY = 0;
+    const page = parentElement.ownerDocument;
+    const previousView = data.purchaseFrequency ? undefined : page[viewKey];
+    let { yaw = 0, pitch = 0, zoom = 1, panX = 0, panY = 0 } = previousView ?? {};
+    if (previousView) rotation.value = previousView.rotation;
+    const restoredSelection = nodes.find(({ selection }) =>
+        selection.kind === data.selection?.kind && selection.key === data.selection?.key);
     let drag = null, frame = 0, highlighted = null, selected = null;
     let quarter = 0, timer = null;
 
@@ -132,6 +142,33 @@ export default function ({ parentElement, data }) {
         trend.hidden = !selected || periods.length === 0;
         if (trend.hidden) return;
 
+        if (data.detail && selected === restoredSelection) {
+            const indices = data.detail.indices;
+            if (!indices.length) {
+                trendLabel.textContent = "Nessun trimestre del dettaglio corrisponde ai filtri attuali.";
+                trendPlot.setAttribute("hidden", "");
+                return;
+            }
+            const plots = data.detail.series.map(({ metric, kind, values }) => {
+                const monetary = metric === "lot_amount";
+                const linked = selected.supplierIndex !== undefined;
+                return {
+                    kind, monetary,
+                    label: monetary ? (linked ? "Valore dei lotti collegati" : "Valore dei lotti")
+                        : (linked ? "Lotti collegati" : "Numero di lotti"),
+                    unit: monetary ? "Valore (€)" : "Lotti",
+                    series: values.map(value => value === null ? null : {
+                        value, text: (monetary ? euro : integer).format(value),
+                    }),
+                };
+            });
+            trendLabel.textContent = plots.map(plot => plot.label).join(" · ") +
+                (selected.supplierIndex !== undefined && plots.some(plot => plot.monetary)
+                    ? " · Importi integrali dei lotti, anche con più aggiudicatari" : "");
+            renderTrend(indices.map(index => periods[index]), plots, indices.indexOf(quarter - 1), true);
+            return;
+        }
+
         const category = selected.categoryIndex;
         const center = selected.centerIndex;
         const label = center !== undefined ? "Lotti pubblicati per trimestre"
@@ -151,17 +188,20 @@ export default function ({ parentElement, data }) {
             if (data.purchaseFrequency && !row) return { value: 0, text: "0" };
             return row?.reported ? { value: row.amount, text: row.amount_label } : null;
         });
-        const values = series.filter(Boolean).map(point => point.value);
-        const minimum = Math.min(0, ...values), maximum = Math.max(0, ...values);
         const monetary = category !== undefined && !data.purchaseFrequency;
-        const rawStep = (maximum - minimum) / 3 || 1;
-        const magnitude = 10 ** Math.floor(Math.log10(rawStep));
-        const step = Math.max(monetary ? 0.01 : 1, [1, 2, 5, 10].find(value => value >= rawStep / magnitude) * magnitude);
-        const lowTick = Math.floor(minimum / step);
-        const highTick = Math.ceil(maximum / step) || (lowTick === 0 ? 1 : 0);
-        const left = 64, right = 460, top = 23, bottom = 115;
-        const x = index => periods.length === 1 ? (left + right) / 2 : left + index * (right - left) / (periods.length - 1);
-        const y = value => bottom - (value / step - lowTick) * (bottom - top) / (highTick - lowTick);
+        renderTrend(periods, [{
+            label, series, monetary, kind: "line",
+            unit: monetary ? "Importo (€)" : data.purchaseFrequency ? "Acquisti" : "Lotti",
+        }], quarter - 1);
+    }
+
+    function renderTrend(timeline, plots, activeIndex, custom = false) {
+        trendPlot.removeAttribute("hidden");
+        const left = 64, right = plots.length === 2 ? 416 : 460, top = 23, bottom = 115;
+        const barCount = plots.filter(plot => plot.kind === "bar").length;
+        const padding = barCount ? Math.min(24, (right - left) / timeline.length / 2) : 0;
+        const x = index => timeline.length === 1 ? (left + right) / 2
+            : left + padding + index * (right - left - 2 * padding) / (timeline.length - 1);
         const axisText = (text, x, y, anchor = "middle", className = "trend-tick") => {
             const node = element("text", { x, y, "text-anchor": anchor, class: className });
             node.textContent = text;
@@ -169,47 +209,73 @@ export default function ({ parentElement, data }) {
         };
         const axes = [
             element("path", { d: `M${left},${top}V${bottom}H${right}`, class: "trend-axis" }),
-            axisText(monetary ? "Importo (€)" : data.purchaseFrequency ? "Acquisti" : "Lotti", left, 13, "start", "trend-axis-title"),
             axisText(data.purchaseFrequency ? "Trimestre della serie" : "Trimestre di pubblicazione",
                 (left + right) / 2, 151, "middle", "trend-axis-title"),
         ];
-        for (let tick = lowTick; tick <= highTick; tick += 1) {
-            const value = tick * step;
-            axes.push(
-                element("line", { x1: left, y1: y(value), x2: right, y2: y(value),
-                    class: tick === 0 ? "trend-axis" : "trend-grid" }),
-                axisText((monetary ? compactAmount : integer).format(value), left - 7, y(value) + 4, "end"),
-            );
-        }
-        const tickCount = Math.min(5, periods.length);
+        const tickCount = Math.min(5, timeline.length);
         for (let tick = 0; tick < tickCount; tick += 1) {
-            const index = Math.round(tick * (periods.length - 1) / Math.max(1, tickCount - 1));
+            const index = Math.round(tick * (timeline.length - 1) / Math.max(1, tickCount - 1));
             axes.push(
                 element("line", { x1: x(index), y1: bottom, x2: x(index), y2: bottom + 4, class: "trend-axis" }),
-                axisText(periods[index].label, x(index), 132, index === periods.length - 1 && index > 0 ? "end" : "middle"),
+                axisText(timeline[index].label, x(index), 132, index === timeline.length - 1 && index > 0 ? "end" : "middle"),
             );
         }
-        const points = series.map((point, index) => point && ({
-            ...point, x: x(index), y: y(point.value),
-        }));
-        const path = points.map((point, index) => point
-            ? `${points[index - 1] ? "L" : "M"}${point.x},${point.y}` : "").join(" ");
-        trendPlot.setAttribute("aria-label", `${label}: ${series.map(
-            (point, index) => `${periods[index].label}: ${point?.text ?? "dato non disponibile"}`,
-        ).join("; ")}`);
+        trendPlot.setAttribute("aria-label", plots.map(({ label, series }) => `${label}: ${series.map(
+            (point, index) => `${timeline[index].label}: ${point?.text ?? "dato non disponibile"}`,
+        ).join("; ")}`).join(". "));
+        let barIndex = 0;
+        const marks = plots.flatMap(({ series, monetary, kind, unit, label }, axis) => {
+            const values = series.filter(Boolean).map(point => point.value);
+            const minimum = Math.min(0, ...values), maximum = Math.max(0, ...values);
+            const rawStep = (maximum - minimum) / 3 || 1;
+            const magnitude = 10 ** Math.floor(Math.log10(rawStep));
+            const step = Math.max(monetary ? 0.01 : 1, ([1, 2, 5, 10].find(value =>
+                value >= rawStep / magnitude) ?? 10) * magnitude);
+            const lowTick = Math.floor(minimum / step);
+            const highTick = Math.ceil(maximum / step) || (lowTick === 0 ? 1 : 0);
+            const y = value => bottom - (value / step - lowTick) * (bottom - top) / (highTick - lowTick);
+            const style = custom ? (monetary ? " trend-value" : " trend-count") : "";
+            const side = axis ? right : left;
+            axes.push(axisText(unit, side, 13, axis ? "end" : "start", `trend-axis-title${style}`));
+            if (axis) axes.push(element("line", { x1: right, x2: right, y1: top, y2: bottom, class: "trend-axis" }));
+            for (let tick = lowTick; tick <= highTick; tick += 1) {
+                const value = tick * step;
+                axes.push(
+                    element("line", { x1: axis ? right : left, y1: y(value), x2: axis ? right + 4 : right, y2: y(value),
+                        class: axis || tick === 0 ? "trend-axis" : "trend-grid" }),
+                    axisText((monetary ? compactAmount : integer).format(value), side + (axis ? 6 : -7),
+                        y(value) + 4, axis ? "start" : "end", `trend-tick${style}`),
+                );
+            }
+            if (kind === "bar") {
+                const width = Math.min(18, padding * 1.4 / barCount);
+                const offset = (barIndex++ - (barCount - 1) / 2) * (width + 1);
+                return series.flatMap((point, index) => point ? [element("rect", {
+                    x: x(index) + offset - width / 2, y: Math.min(y(point.value), y(0)), width,
+                    height: Math.max(1, Math.abs(y(0) - y(point.value))), class: `trend-bar${style}`,
+                }, `${timeline[index].label} · ${label}: ${point.text}`)] : []);
+            }
+            const path = series.map((point, index) => point
+                ? `${series[index - 1] ? "L" : "M"}${x(index)},${y(point.value)}` : "").join(" ");
+            return [
+                element("path", { d: path, class: `trend-line${style}` }),
+                ...series.flatMap((point, index) => point ? [element("circle", {
+                    cx: x(index), cy: y(point.value), r: index === activeIndex ? 4 : 2.5, class: `trend-point${style}`,
+                }, `${timeline[index].label} · ${label}: ${point.text}`)] : []),
+            ];
+        });
         trendPlot.replaceChildren(
             ...axes,
-            ...(quarter ? [element("line", { x1: x(quarter - 1), y1: top, x2: x(quarter - 1), y2: bottom,
+            ...marks.filter(mark => mark.tagName === "rect"),
+            ...(activeIndex >= 0 ? [element("line", { x1: x(activeIndex), y1: top, x2: x(activeIndex), y2: bottom,
                 class: "trend-quarter" })] : []),
-            element("path", { d: path, class: "trend-line" }),
-            ...points.flatMap((point, index) => point ? [element("circle", {
-                cx: point.x, cy: point.y, r: index === quarter - 1 ? 4 : 2.5, class: "trend-point",
-            }, `${periods[index].label}: ${point.text}`)] : []),
+            ...marks.filter(mark => mark.tagName !== "rect"),
         );
     }
 
     function showQuarter(index) {
         quarter = index;
+        saveView();
         const period = periods[index - 1];
         const label = period?.label ?? "Tutti i periodi";
         const coverage = period?.coverage ?? data.coverage;
@@ -323,7 +389,16 @@ export default function ({ parentElement, data }) {
     }
 
     function redraw() {
+        saveView();
         if (!frame) frame = requestAnimationFrame(render);
+    }
+
+    function saveView() {
+        if (!data.purchaseFrequency) {
+            page[viewKey] = {
+                yaw, pitch, zoom, panX, panY, rotation: rotation.value, quarter: periods[quarter - 1]?.label,
+            };
+        }
     }
 
     function hitTest(event) {
@@ -371,12 +446,16 @@ export default function ({ parentElement, data }) {
         }
     }
 
-    function select(node) {
+    function select(node, notify = true) {
+        const changed = selected !== node;
         selected?.mark.classList.remove("selected-node");
         selected = node;
         selected?.mark.classList.add("selected-node");
         highlight();
         showTrend();
+        if (changed && notify && !data.purchaseFrequency) {
+            setStateValue("selection", node?.selection ?? null);
+        }
     }
 
     on(graph, "pointerdown", event => {
@@ -445,7 +524,8 @@ export default function ({ parentElement, data }) {
 
     const observer = new ResizeObserver(redraw);
     observer.observe(graph);
-    showQuarter(0);
+    showQuarter(periods.findIndex(period => period.label === previousView?.quarter) + 1);
+    if (restoredSelection) select(restoredSelection, false);
     render();
     return () => {
         pause();

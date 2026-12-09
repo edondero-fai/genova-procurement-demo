@@ -14,9 +14,13 @@ NetworkEntity = Literal["awardee", "category", "cost_center"]
 
 
 @dataclass(frozen=True)
-class NetworkFocus:
+class NetworkSelection:
     kind: NetworkEntity
     key: str
+
+
+@dataclass(frozen=True)
+class NetworkFocus(NetworkSelection):
     mode: Literal["filter", "highlight"]
 
 
@@ -37,11 +41,46 @@ class NetworkDetails:
 
 
 def focus_lots(
-    lots: Sequence[ProcurementLot], links: dict[str, set[str]], focus: NetworkFocus,
+    lots: Sequence[ProcurementLot], links: dict[str, set[str]], focus: NetworkSelection,
 ) -> list[ProcurementLot]:
     if focus.kind == "awardee":
         return [lot for lot in lots if focus.key in links.get(lot.cig, ())]
     return [lot for lot in lots if getattr(lot, focus.kind) == focus.key]
+
+
+def network_lots(
+    lots: Sequence[ProcurementLot], links: dict[str, set[str]], awardee: str | None, view: NetworkView,
+) -> tuple[Sequence[ProcurementLot], str | None]:
+    focus = view.focus
+    if focus is None or focus.mode != "filter":
+        return lots, awardee
+    if focus.kind == "awardee":
+        if awardee not in (None, focus.key):
+            return [], awardee
+        awardee = focus.key
+    return focus_lots(lots, links, focus), awardee
+
+
+def selected_network_lots(
+    lots: Sequence[ProcurementLot], links: dict[str, set[str]], awardee: str | None,
+    view: NetworkView, selection: NetworkSelection,
+) -> list[ProcurementLot]:
+    if selection.kind == "cost_center" and (not view.show_cost_centers or not selection.key.strip()):
+        return []
+    if selection.kind == "awardee" and awardee not in (None, selection.key):
+        return []
+    return focus_lots(lots, links, selection)
+
+
+def detail_totals(
+    lots: Sequence[ProcurementLot],
+) -> dict[tuple[int, int], dict[str, Decimal | int]]:
+    totals: dict[tuple[int, int], dict[str, Decimal | int]] = {}
+    for lot in {lot.cig: lot for lot in lots}.values():
+        row = totals.setdefault(publication_quarter(lot), {"lot_count": 0, "lot_amount": Decimal(0)})
+        row["lot_count"] += 1
+        row["lot_amount"] += lot.lot_amount
+    return totals
 
 
 def publication_quarter(lot: ProcurementLot) -> tuple[int, int]:
@@ -145,6 +184,7 @@ def network_data(
             supplier_id = len(supplier_nodes)
             supplier_indices[supplier] = supplier_id
             supplier_nodes.append({
+                "key": supplier,
                 "name": names[supplier],
                 "wins": supplier_totals[supplier],
                 "area": 460 * supplier_totals[supplier] / max_wins,

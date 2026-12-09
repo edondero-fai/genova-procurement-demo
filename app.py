@@ -1,10 +1,12 @@
 """Streamlit entry point for the Genoa procurement dashboard."""
 
 import csv
+import logging
 import os
+import sqlite3
 from collections import Counter, defaultdict
 from collections.abc import Sequence
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -13,8 +15,11 @@ import streamlit as st
 from openai import OpenAI, OpenAIError
 from pydantic import ValidationError
 
-from dashboard_agents.anac.agent import run_turn
-from dashboard_agents.anac.tools import NETWORK, ChartSpec as AnacChartSpec, Layout as AnacLayout, chart_shape
+from dashboard_agents.anac.agent import MODEL, run_turn
+from dashboard_agents.anac.tools import (
+    NETWORK, ChartSpec as AnacChartSpec, Layout as AnacLayout, UpdateNetworkDetail, chart_shape,
+)
+from dashboard_agents.anac.usage import USD_SCALE, TurnUsage, save_usage, usage_history
 from anac_queries import (
     DIMENSION_LABELS as ANAC_DIMENSIONS,
     METRIC_LABELS as ANAC_METRICS,
@@ -30,17 +35,21 @@ from pilot import PILOT_FILES, PilotLot, purchase_network, read_pilot
 from procurement import ProcurementLot, read_awardees, read_procurement, supply_lot_comparisons, winning_pairs
 from procurement_network import (
     NetworkDetails,
+    NetworkSelection,
     NetworkView,
     awardee_counts,
     category_amounts,
     coverage,
-    focus_lots,
+    detail_totals,
     network_data,
+    network_lots,
     publication_quarter,
     quarter_range,
+    selected_network_lots,
 )
 
 ROOT = Path(__file__).resolve().parent
+logger = logging.getLogger(__name__)
 ANAC_FILE = ROOT / "datasets" / "ANAC_Comune_di_Genova_2024-2026.csv"
 AWARDEES_FILE = ROOT / "datasets" / "ANAC_Aggiudicatari_Comune_di_Genova_2024-2026.csv"
 HISTORICAL_CIG_FILE = ROOT / "datasets" / "ANAC_CIG_Comune_di_Genova_2023.csv"
@@ -166,7 +175,7 @@ def procurement_component():
 def show_procurement_chart(
     lots: Sequence[ProcurementLot], counts: Counter[tuple[str, str]], names: dict[str, str], measure: str,
     links: dict[str, set[str]], awardee: str | None, periods: Sequence[tuple[int, int]], last_publication: str,
-    view: NetworkView,
+    view: NetworkView, selection: NetworkSelection | None, detail: UpdateNetworkDetail | None,
 ) -> None:
     st.subheader("Rete di categorie, centri di costo e aggiudicatari" if view.show_cost_centers
                  else "Rete di categorie e aggiudicatari")
@@ -175,12 +184,10 @@ def show_procurement_chart(
         label = names.get(focus.key, "Aggiudicatario") if focus.kind == "awardee" else focus.key
         st.caption(f"{'Filtro della rete' if focus.mode == 'filter' else 'In evidenza'} · {label}")
         if focus.mode == "filter":
-            lots = focus_lots(lots, links, focus)
-            if not lots or (focus.kind == "awardee" and awardee not in (None, focus.key)):
+            lots, awardee = network_lots(lots, links, awardee, view)
+            if not lots:
                 st.info("Nessun lotto nella rete per il focus e i filtri attuali.")
                 return
-            if focus.kind == "awardee":
-                awardee = focus.key
             counts = awardee_counts(lots, links, awardee)
     st.caption(
         "Le bolle colorate rappresentano le categorie e quelle scure gli aggiudicatari. "
@@ -212,7 +219,25 @@ def show_procurement_chart(
     if focus and focus.mode == "highlight" and "focus" not in graph:
         st.info("Il nodo in evidenza non è presente con i filtri attuali.")
     graph["coverage"] = coverage(lots, links)
-    procurement_component()(data=graph, key="anac_network")
+    graph["selection"] = None
+    if selection and (selected_lots := selected_network_lots(lots, links, awardee, view, selection)):
+        graph["selection"] = {"kind": selection.kind, "key": selection.key}
+        if detail:
+            totals = detail_totals(selected_lots)
+            indices = [index for index, period in enumerate(periods) if detail.includes(period)]
+            graph["detail"] = {
+                "indices": indices,
+                "series": [{
+                    **series.model_dump(),
+                    "values": [
+                        None if selection.kind == "awardee" and (
+                            periods[index][0] == 2023 or (snapshots[index][3]["lots"] and not snapshots[index][3]["linked"])
+                        ) else float(totals.get(periods[index], {}).get(series.metric, 0))
+                        for index in indices
+                    ],
+                } for series in detail.series],
+            }
+    procurement_component()(data=graph, key="anac_network", on_selection_change=lambda: None)
     st.caption(
         f"Trimestri per data di pubblicazione del lotto. Ultima pubblicazione nell’export: {last_publication}. "
         "Il cursore aggiorna la rete. Totali e tabelle seguono i filtri della barra laterale."
@@ -246,9 +271,50 @@ def show_awardee_categories(
     )
 
 
-def show_anac_assistant(data: AnacData, scope: AnacScope) -> AnacLayout:
-    layout = st.session_state.get("anac_layout", AnacLayout())
+def show_anac_usage(path: Path) -> None:
+    with st.expander("Consumi e costi dell’assistente"):
+        try:
+            summary, recent = usage_history(path)
+        except sqlite3.Error:
+            logger.exception("Could not read ANAC assistant usage")
+            st.warning("Lo storico dei consumi non è disponibile.")
+            return
+        if not summary or not summary["requests"]:
+            st.caption("Nessuna richiesta registrata.")
+            return
+        total = f"${italian_number(Decimal(summary['cost']) / USD_SCALE, 6)}" if summary["reported_calls"] else "—"
+        st.markdown(
+            f"**Spesa totale stimata (USD) {total}** · "
+            f"{italian_number(summary['requests'])} richieste · {italian_number(summary['tokens'])} token"
+        )
+        missing_calls = summary["calls"] - summary["reported_calls"]
+        if missing_calls:
+            st.warning(f"Consumi non comunicati dall’API per {italian_number(missing_calls)} chiamate.")
+        st.caption("Ultime 25 richieste su questo server. Stime in USD alla tariffa standard OpenAI.")
+        st.dataframe(
+            [{
+                "Data e ora (UTC)": row["started"][:19].replace("T", " "),
+                "Modello": row["model"],
+                "Esito": "Completata" if row["completed"] else "Interrotta",
+                "Chiamate con consumi": f"{row['reported_calls']}/{row['calls']}",
+                "Token input": row["input_tokens"] if row["reported_calls"] else None,
+                "Token da cache": row["cached_tokens"] if row["reported_calls"] else None,
+                "Token scritti in cache": row["cache_write_tokens"] if row["reported_calls"] else None,
+                "Token output": row["output_tokens"] if row["reported_calls"] else None,
+                "Costo stimato (USD)": row["cost"] / USD_SCALE if row["reported_calls"] else None,
+            } for row in recent],
+            column_config={"Costo stimato (USD)": st.column_config.NumberColumn(format="%.6f")},
+            hide_index=True,
+            width="stretch",
+        )
+
+
+def show_anac_assistant(
+    data: AnacData, scope: AnacScope, layout: AnacLayout, selection: NetworkSelection | None,
+    periods: Sequence[tuple[int, int]],
+) -> AnacLayout:
     enabled = bool(os.getenv("OPENAI_API_KEY"))
+    usage_path = Path(os.getenv("ANAC_USAGE_DB") or ROOT / ".anac-usage.sqlite3")
     with st.form("anac_assistant", clear_on_submit=True, border=False):
         prompt = st.text_input(
             "Chiedi all’assistente ANAC",
@@ -262,10 +328,14 @@ def show_anac_assistant(data: AnacData, scope: AnacScope) -> AnacLayout:
         if not prompt.strip():
             st.warning("Descrivi la vista o la modifica che vuoi ottenere.")
         else:
+            started = datetime.now(UTC)
+            usage = TurnUsage()
+            completed = False
             try:
                 with st.spinner("Aggiornamento della vista ANAC…"):
                     with OpenAI(max_retries=0) as client:
-                        layout, message = run_turn(client, prompt.strip(), data, scope, layout)
+                        layout, message = run_turn(client, prompt.strip(), data, scope, layout, usage, selection, periods)
+                    completed = True
                     st.session_state.anac_layout = layout
                 st.text(message)
             except QueryError as error:
@@ -274,7 +344,14 @@ def show_anac_assistant(data: AnacData, scope: AnacScope) -> AnacLayout:
                 st.warning("L’assistente ANAC ha restituito una risposta non valida. Riformula la richiesta.")
             except (OpenAIError, OSError):
                 st.error("Assistente ANAC non disponibile. Controlla la configurazione e riprova.")
-    if (layout.charts or layout.network_measure or layout.network_view != NetworkView()) and st.button(
+            finally:
+                try:
+                    save_usage(usage_path, started, MODEL, completed, usage)
+                except sqlite3.Error:
+                    logger.exception("Could not save ANAC assistant usage")
+                    st.warning("Non è stato possibile registrare i consumi di questa richiesta.")
+    show_anac_usage(usage_path)
+    if (layout.charts or layout.network_measure or layout.network_view != NetworkView() or layout.network_detail) and st.button(
         "Ripristina dashboard ANAC", key="anac_reset",
     ):
         st.session_state.pop("anac_layout", None)
@@ -448,13 +525,23 @@ def show_procurement() -> None:
     if awardee is not None:
         scope["awardee"] = (awardee,)
     data = AnacData(modern, historical, links, names)
-    layout = show_anac_assistant(data, scope)
     year_scope = data.year_scope(scope)
     periods = [
         period for period in quarter_range(year_scope, years)
         if selected_period is None or period_key(period) == selected_period
     ] if year_scope else []
     lots = data.select(year_scope, scope)
+    layout = st.session_state.get("anac_layout", AnacLayout())
+    selection = None
+    clicked = st.session_state.get("anac_network", {}).get("selection")
+    if NETWORK not in layout.charts and isinstance(clicked, dict):
+        kind, key = clicked.get("kind"), clicked.get("key")
+        if kind in ("awardee", "category", "cost_center") and isinstance(key, str):
+            candidate = NetworkSelection(kind, key)
+            visible_lots, visible_awardee = network_lots(lots, links, awardee, layout.network_view)
+            if selected_network_lots(visible_lots, links, visible_awardee, layout.network_view, candidate):
+                selection = candidate
+    layout = show_anac_assistant(data, scope, layout, selection, periods)
     if not lots:
         st.info("Nessun lotto corrisponde ai filtri ANAC.")
         for chart_id, spec in layout.charts.items():
@@ -479,7 +566,7 @@ def show_procurement() -> None:
     else:
         show_procurement_chart(
             lots, counts, names, layout.network_measure or measure, links, awardee, periods,
-            last_publication, layout.network_view,
+            last_publication, layout.network_view, selection, layout.network_detail,
         )
     for chart_id, spec in layout.charts.items():
         if chart_id != NETWORK:

@@ -1,14 +1,20 @@
 """Tool contracts and local operations for the Appalti ANAC assistant."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Annotated, Literal
+
+from pydantic import Field
 
 from anac_queries import (
     Aggregate, AnacData, ChartKind, Query, QueryError, Scope, TIME, ToolInput, aggregate_anac, resolve_value,
 )
-from procurement_network import AwardeeLinks, NetworkEntity, NetworkFocus, NetworkView
+from procurement_network import (
+    AwardeeLinks, NetworkEntity, NetworkFocus, NetworkSelection, NetworkView, network_lots, selected_network_lots,
+)
 
 NETWORK = "rete"
+NETWORK_DETAIL = "dettaglio-rete"
 MAX_CHARTS = 6
 
 
@@ -35,17 +41,39 @@ class UpdateNetwork(ToolInput):
     clear_focus: bool
 
 
+DetailQuarter = Annotated[str, Field(pattern=r"^[0-9]{4}-T[1-4]$")]
+
+
+class DetailSeries(ToolInput):
+    metric: Literal["lot_count", "lot_amount"]
+    kind: Literal["bar", "line"]
+
+
+class UpdateNetworkDetail(ToolInput):
+    series: list[DetailSeries] = Field(max_length=2)
+    from_quarter: DetailQuarter | None
+    through_quarter: DetailQuarter | None
+
+    def includes(self, period: tuple[int, int]) -> bool:
+        key = f"{period[0]}-T{period[1]}"
+        return (self.from_quarter is None or self.from_quarter <= key) and (
+            self.through_quarter is None or key <= self.through_quarter
+        )
+
+
 TOOL_MODELS = {
     "query_anac": Query,
     "apply_chart": ApplyChart,
     "set_network": SetNetwork,
     "update_network": UpdateNetwork,
+    "update_network_detail": UpdateNetworkDetail,
 }
 TOOL_DESCRIPTIONS = {
     "query_anac": "Run an aggregate locally. Returns only a query ID and result shape.",
     "apply_chart": "Add a chart (null chart_id) or update an existing chart or rete. Null query_id reuses its query.",
     "set_network": "Restore rete. Null measure uses the sidebar measure, otherwise override the network measure.",
     "update_network": "Edit network bubbles and link visibility, or filter/highlight a cost centre, CPV category, or awardee. Null fields keep the current setting. Null focus kind and name reuse the current target.",
+    "update_network_detail": "Edit the quarterly plot for the clicked network node. Set one or both metrics and a line or bar per metric. Null quarter bounds use the sidebar scope. Empty series restores the default plot.",
 }
 TOOLS = [
     {"type": "function", "name": name, "description": TOOL_DESCRIPTIONS[name],
@@ -66,8 +94,9 @@ class Layout:
     network_measure: Literal["lot_amount", "award_amount"] | None = None
     last_edited: str | None = None
     network_view: NetworkView = NetworkView()
+    network_detail: UpdateNetworkDetail | None = None
 
-    def context(self) -> dict:
+    def context(self, selection: NetworkSelection | None = None) -> dict:
         return {
             "last_edited": self.last_edited,
             "charts": [
@@ -78,6 +107,8 @@ class Layout:
             "network_measure_override": self.network_measure,
             "network_cost_centers": self.network_view.show_cost_centers,
             "network_awardee_links": self.network_view.awardee_links,
+            "network_detail_selection": selection.kind if selection else None,
+            "network_detail": self.network_detail.model_dump() if self.network_detail else None,
             "network_focus": (
                 {"kind": self.network_view.focus.kind, "mode": self.network_view.focus.mode}
                 if self.network_view.focus else None
@@ -136,6 +167,7 @@ def chart_shape(query: Query, kind: ChartKind, cardinalities: list[int]) -> None
 def execute_tool(
     name: str, raw_arguments: str, call_index: int, data: AnacData, scope: Scope,
     staged: Layout, queries: dict[str, tuple[Query, Aggregate]],
+    selection: NetworkSelection | None = None, periods: Sequence[tuple[int, int]] = (),
 ) -> dict:
     arguments = TOOL_MODELS[name].model_validate_json(raw_arguments)
     if isinstance(arguments, Query):
@@ -174,6 +206,25 @@ def execute_tool(
         staged.charts.pop(NETWORK, None)
         staged.last_edited = NETWORK
         tool_result = {"status": "ok", "chart_id": NETWORK}
+    elif isinstance(arguments, UpdateNetworkDetail):
+        if NETWORK in staged.charts:
+            raise QueryError("Ripristina la rete ANAC e seleziona una bolla per modificare il dettaglio.")
+        if arguments.series:
+            if selection is None:
+                raise QueryError("Seleziona una bolla della rete ANAC per modificare il dettaglio.")
+            awardee = next(iter(scope.get("awardee", ())), None)
+            lots, awardee = network_lots(
+                data.select(data.year_scope(scope), scope), data.links, awardee, staged.network_view,
+            )
+            if not selected_network_lots(lots, data.links, awardee, staged.network_view, selection):
+                raise QueryError("La bolla selezionata non è visibile con i filtri attuali.")
+            if len({series.metric for series in arguments.series}) != len(arguments.series):
+                raise QueryError("Scegli una sola visualizzazione per ciascuna misura del dettaglio.")
+            if not any(map(arguments.includes, periods)):
+                raise QueryError("Scegli un intervallo di trimestri incluso nei filtri attuali.")
+        staged.network_detail = arguments if arguments.series else None
+        staged.last_edited = NETWORK_DETAIL
+        tool_result = {"status": "ok", "chart_id": NETWORK_DETAIL}
     else:
         staged.charts.pop(NETWORK, None)
         staged.network_measure = arguments.measure

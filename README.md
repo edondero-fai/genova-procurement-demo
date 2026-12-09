@@ -50,6 +50,10 @@ For the bubble network, try `Aggiungi i centri di costo alla rete`, then `Nascon
 
 The [ANAC tool guide](docs/anac-tooling.md) covers extending the tools. Use the [ANAC plot-tool skill](skills/anac-plot-tools/SKILL.md) when designing a new chart or comparison. The assistant code, tool definitions, and [runtime instructions](dashboard_agents/anac/instructions.md) live in `dashboard_agents/anac/`.
 
+Open **Consumi e costi dell’assistente** in **Appalti ANAC** to see the total estimated OpenAI spend in USD and the last 25 requests. The tracker counts every API call in a request and flags calls whose token usage was unavailable. Estimates use [GPT-6 Luna Standard rates](https://developers.openai.com/api/docs/models/gpt-6-luna). History starts with the first request after setup and stores usage totals without prompt text.
+
+History is shared across this server’s dashboard sessions and persists in `.anac-usage.sqlite3`. Set `ANAC_USAGE_DB` to a file on a writable persistent volume if the app directory is read-only or ephemeral.
+
 ## Verify
 
 ```sh

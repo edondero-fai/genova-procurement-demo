@@ -28,7 +28,7 @@ For explicit change, define the baseline and comparison periods and whether the 
 
 - **Query tools** prepare the data for the comparison. Extend `query_anac` for operations that compose with existing measures, grouping, or filters. Give specialized analyses a typed local query when they have their own matching or eligibility rules.
 - **Chart tools** add or update a visualization. Use `apply_chart` for standard plots, with a validated query reference, chart kind chosen by Luna, and optional chart ID. Keep axes, labels, and other display details in the renderer.
-- **Interaction tools** control what the dashboard does with an existing view. Use `update_network` for the cost-centre layer and node focus. A highlight preserves the graph and emphasizes connected nodes and edges. A filter rebuilds the network from the matching lots. Keep user-driven interactions, such as clicking a heatmap cell to open its lots, in the renderer. Add a model-callable action when a prompt needs to trigger or configure the interaction.
+- **Interaction tools** control what the dashboard does with an existing view. Use `update_network` for the cost-centre layer and node focus. A highlight preserves the graph and emphasizes connected nodes and edges. A filter rebuilds the network from the matching lots. Use `update_network_detail` for the selected bubble’s quarterly plot, including overlays of lot count and lot value with axes for each unit. Keep user-driven interactions, such as clicking a heatmap cell to open its lots, in the renderer. Add a model-callable action when a prompt needs to trigger or configure the interaction.
 
 ## Validate the result
 
