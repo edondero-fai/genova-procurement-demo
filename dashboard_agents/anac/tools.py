@@ -7,7 +7,9 @@ from typing import Annotated, Literal
 from pydantic import Field
 
 from anac_queries import (
-    Aggregate, AnacData, ChartKind, Query, QueryError, Scope, TIME, ToolInput, aggregate_anac, resolve_value,
+    DIMENSION_LABELS, Aggregate, AggregateQuery, AnacData, ChartKind, FilterOverride, Query, QueryError, Scope, TIME,
+    TeamMeasure, ToolInput, TopCostCenterTrend, aggregate_anac, query_scope, rank_supplier_teams, resolve_value,
+    supplier_team_lots,
 )
 from procurement_network import (
     AwardeeLinks, NetworkEntity, NetworkFocus, NetworkSelection, NetworkView, network_lots, selected_network_lots,
@@ -15,7 +17,14 @@ from procurement_network import (
 
 NETWORK = "rete"
 NETWORK_DETAIL = "dettaglio-rete"
+ANALYSIS_SLOT = "analisi"
 MAX_CHARTS = 6
+AnalysisKind = Literal[
+    "coordination", "procedures", "supplier_teams", "frequency", "frequency_heatmap", "supplier_comparison",
+    "smartcig", "pilot",
+]
+OverlayCount = Literal["lot_count", "procedure_count", "awardee_count", "cost_center_count"]
+OverlayAmount = Literal["lot_amount", "award_amount"]
 
 
 class ApplyChart(ToolInput):
@@ -24,8 +33,25 @@ class ApplyChart(ToolInput):
     kind: ChartKind
 
 
+class ApplyOverlay(ToolInput):
+    chart_id: str | None
+    query_id: str | None
+    count_metric: OverlayCount
+    amount_metric: OverlayAmount
+
+
 class SetNetwork(ToolInput):
     measure: Literal["lot_amount", "award_amount"] | None
+
+
+class ShowAnalysis(ToolInput):
+    kind: AnalysisKind | None
+
+
+class QuerySupplierTeams(ToolInput):
+    sort_by: TeamMeasure
+    top_n: int = Field(ge=1, le=30)
+    filters: list[FilterOverride] = Field(max_length=len(DIMENSION_LABELS))
 
 
 class FocusRequest(ToolInput):
@@ -63,14 +89,22 @@ class UpdateNetworkDetail(ToolInput):
 
 TOOL_MODELS = {
     "query_anac": Query,
+    "query_top_cost_center_trend": TopCostCenterTrend,
     "apply_chart": ApplyChart,
+    "apply_overlay": ApplyOverlay,
+    "show_analysis": ShowAnalysis,
+    "query_supplier_teams": QuerySupplierTeams,
     "set_network": SetNetwork,
     "update_network": UpdateNetwork,
     "update_network_detail": UpdateNetworkDetail,
 }
 TOOL_DESCRIPTIONS = {
     "query_anac": "Run an aggregate locally. Returns only a query ID and result shape.",
-    "apply_chart": "Add a chart (null chart_id) or update an existing chart or rete. Null query_id reuses its query.",
+    "query_top_cost_center_trend": "Rank named cost centres by the chosen monetary total across the filtered period and return a query ID for the leading centre's quarterly trend. The chart names the centre locally.",
+    "apply_chart": "Put an aggregate in analisi below the network, add a chart (null chart_id), or edit an existing chart or rete. Null query_id reuses its query.",
+    "apply_overlay": "Overlay a count and a euro amount with separate axes. Use the same grouping and filters for both. Supply a query_anac ID or null to reuse the existing chart's query.",
+    "show_analysis": "Show an existing Analisi ANAC or Frequenza acquisti chart in the slot below the bubble network. Null kind clears the slot.",
+    "query_supplier_teams": "Rank repeated lead/member pairs by distinct procedures or lots won together. Show a table in analisi and return only status and row count.",
     "set_network": "Restore rete. Null measure uses the sidebar measure, otherwise override the network measure.",
     "update_network": "Edit network bubbles and link visibility, or filter/highlight a cost centre, CPV category, or awardee. Null fields keep the current setting. Null focus kind and name reuse the current target.",
     "update_network_detail": "Edit the quarterly plot for the clicked network node. Set one or both metrics and a line or bar per metric. Null quarter bounds use the sidebar scope. Empty series restores the default plot.",
@@ -84,8 +118,9 @@ TOOLS = [
 
 @dataclass(frozen=True)
 class ChartSpec:
-    kind: ChartKind
-    query: Query
+    kind: ChartKind | Literal["overlay"]
+    query: AggregateQuery
+    overlay_amount: OverlayAmount | None = None
 
 
 @dataclass
@@ -95,15 +130,22 @@ class Layout:
     last_edited: str | None = None
     network_view: NetworkView = NetworkView()
     network_detail: UpdateNetworkDetail | None = None
+    analysis: AnalysisKind | None = None
+    supplier_team_query: QuerySupplierTeams | None = None
 
     def context(self, selection: NetworkSelection | None = None) -> dict:
         return {
             "last_edited": self.last_edited,
             "charts": [
-                {"id": chart_id, "kind": spec.kind, "query": spec.query.model_dump()}
+                {"id": chart_id, "kind": spec.kind, "query": spec.query.model_dump(),
+                 "query_tool": "query_top_cost_center_trend" if isinstance(spec.query, TopCostCenterTrend) else "query_anac",
+                 "overlay_amount": spec.overlay_amount}
                 for chart_id, spec in self.charts.items()
             ],
             "network_slot": NETWORK,
+            "analysis_slot": ANALYSIS_SLOT,
+            "analysis_kind": self.analysis,
+            "supplier_team_query": self.supplier_team_query.model_dump() if self.supplier_team_query else None,
             "network_measure_override": self.network_measure,
             "network_cost_centers": self.network_view.show_cost_centers,
             "network_awardee_links": self.network_view.awardee_links,
@@ -145,7 +187,7 @@ def update_network_view(request: UpdateNetwork, current: NetworkView, data: Anac
     return NetworkView(show_centers, focus, request.awardee_links or current.awardee_links)
 
 
-def chart_shape(query: Query, kind: ChartKind, cardinalities: list[int]) -> None:
+def chart_shape(query: AggregateQuery, kind: ChartKind, cardinalities: list[int]) -> None:
     dimensions = len(query.group_by)
     time_axes = TIME.intersection(query.group_by)
     if kind == "metric" and dimensions:
@@ -164,13 +206,26 @@ def chart_shape(query: Query, kind: ChartKind, cardinalities: list[int]) -> None
         raise QueryError("Ci sono troppe categorie per il grafico. Chiedi una classifica o usa una tabella.")
 
 
+def overlay_amount_result(
+    data: AnacData, scope: Scope, query: AggregateQuery, count: Aggregate, metric: OverlayAmount,
+) -> Aggregate:
+    if not isinstance(query, Query) or not query.group_by or query.top_n is not None:
+        raise QueryError("Per sovrapporre numero e valore usa un raggruppamento senza classifica.")
+    if len(count.rows) > 30:
+        raise QueryError("Ci sono troppi gruppi per sovrapporre numero e valore. Restringi i filtri.")
+    amount_query = query.model_copy(update={"metric": metric})
+    result = aggregate_anac(data, scope, amount_query)
+    result.require_values(amount_query)
+    return result
+
+
 def execute_tool(
     name: str, raw_arguments: str, call_index: int, data: AnacData, scope: Scope,
-    staged: Layout, queries: dict[str, tuple[Query, Aggregate]],
+    staged: Layout, queries: dict[str, tuple[AggregateQuery, Aggregate]],
     selection: NetworkSelection | None = None, periods: Sequence[tuple[int, int]] = (),
 ) -> dict:
     arguments = TOOL_MODELS[name].model_validate_json(raw_arguments)
-    if isinstance(arguments, Query):
+    if isinstance(arguments, (Query, TopCostCenterTrend)):
         result = aggregate_anac(data, scope, arguments)
         result.require_values(arguments)
         query_id = f"q{call_index}"
@@ -180,13 +235,13 @@ def execute_tool(
             "cardinalities": result.cardinalities(arguments),
             "truncated": result.truncated,
         }
-    elif isinstance(arguments, ApplyChart):
+    elif isinstance(arguments, (ApplyChart, ApplyOverlay)):
         chart_id = arguments.chart_id
         if chart_id is None:
-            if sum(key != NETWORK for key in staged.charts) >= MAX_CHARTS:
+            if sum(key not in {NETWORK, ANALYSIS_SLOT} for key in staged.charts) >= MAX_CHARTS:
                 raise QueryError("Ci sono già sei grafici aggiunti. Aggiorna un grafico esistente.")
             chart_id = next(f"grafico-{i}" for i in range(1, MAX_CHARTS + 1) if f"grafico-{i}" not in staged.charts)
-        elif chart_id != NETWORK and chart_id not in staged.charts:
+        elif chart_id not in {NETWORK, ANALYSIS_SLOT} and chart_id not in staged.charts:
             raise QueryError("Il grafico da aggiornare non è presente.")
         existing = staged.charts.get(chart_id)
         if arguments.query_id in queries:
@@ -196,11 +251,52 @@ def execute_tool(
             result = aggregate_anac(data, scope, query)
         else:
             raise QueryError("Seleziona un risultato della richiesta corrente o una vista con una query.")
+        overlay_amount = None
+        if isinstance(arguments, ApplyOverlay):
+            kind = "overlay"
+            overlay_amount = arguments.amount_metric
+            if not isinstance(query, Query):
+                raise QueryError("Usa query_anac per definire i filtri e il raggruppamento della sovrapposizione.")
+            if query.metric != arguments.count_metric:
+                query = query.model_copy(update={"metric": arguments.count_metric})
+                result = aggregate_anac(data, scope, query)
+        else:
+            kind = arguments.kind
+            if arguments.query_id is None and existing and existing.overlay_amount:
+                if kind != "table":
+                    raise QueryError("Per mantenere entrambe le misure usa la sovrapposizione o una tabella.")
+                overlay_amount = existing.overlay_amount
         result.require_values(query)
-        chart_shape(query, arguments.kind, result.cardinalities(query))
-        staged.charts[chart_id] = ChartSpec(arguments.kind, query)
+        if overlay_amount:
+            overlay_amount_result(data, scope, query, result, overlay_amount)
+        else:
+            chart_shape(query, kind, result.cardinalities(query))
+        staged.charts[chart_id] = ChartSpec(kind, query, overlay_amount)
+        if chart_id == ANALYSIS_SLOT:
+            staged.analysis = None
+            staged.supplier_team_query = None
+            staged.charts.pop(NETWORK, None)
         staged.last_edited = chart_id
         tool_result = {"status": "ok", "chart_id": chart_id}
+    elif isinstance(arguments, (ShowAnalysis, QuerySupplierTeams)):
+        if isinstance(arguments, QuerySupplierTeams):
+            ranking_scope = query_scope(data, scope, arguments.filters)
+            lots = supplier_team_lots(data, ranking_scope)
+            teams = rank_supplier_teams(data, lots, arguments.sort_by, ranking_scope.get("awardee", ()))
+            if not teams:
+                raise QueryError("Nessuna coppia capofila–membro ha vinto insieme più di un lotto con questi filtri.")
+            staged.analysis = "supplier_teams"
+            staged.supplier_team_query = arguments
+        else:
+            staged.analysis = arguments.kind
+            staged.supplier_team_query = None
+        staged.charts.pop(ANALYSIS_SLOT, None)
+        if staged.analysis:
+            staged.charts.pop(NETWORK, None)
+        staged.last_edited = ANALYSIS_SLOT
+        tool_result = {"status": "ok", "chart_id": ANALYSIS_SLOT}
+        if isinstance(arguments, QuerySupplierTeams):
+            tool_result["rows"] = min(len(teams), arguments.top_n)
     elif isinstance(arguments, UpdateNetwork):
         staged.network_view = update_network_view(arguments, staged.network_view, data, scope)
         staged.charts.pop(NETWORK, None)

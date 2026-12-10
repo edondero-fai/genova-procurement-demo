@@ -34,6 +34,71 @@ class ProcurementNetworkTests(unittest.TestCase):
 
 
 class DashboardTests(unittest.TestCase):
+    def test_expense_treemap_uses_filtered_totals_and_opposite_dimension_for_details(self):
+        app = AppTest.from_file(str(ROOT / "app.py"), default_timeout=20).run()
+        original_nodes = json.loads(app.get("bidi_component")[0].proto.json)["categories"]
+        original_colors = {node["category"]: node["color"] for node in original_nodes}
+        app.sidebar.multiselect(key="anac_year").set_value([2025]).run()
+        lots = [
+            lot for lot in read_procurement(ROOT / "datasets" / "ANAC_Comune_di_Genova_2024-2026.csv")
+            if lot.publication_year == 2025
+        ]
+
+        def click_tile(chart, group):
+            widgets = app._tree.get_widget_states()
+            selection = widgets.widgets.add(id=chart.proto.id)
+            selection.string_value = json.dumps({"selection": {"tile": [{"gruppo": group}]}})
+            app._run(widgets)
+            self.assertFalse(app.exception, list(app.exception))
+            return next(table.value for table in app.dataframe if "Quota" in table.value)
+
+        chart = app.get("vega_lite_chart")[0]
+        self.assertLess(list(app).index(app.get("bidi_component")[0]), list(app).index(chart))
+        scale = json.loads(chart.proto.spec)["layer"][0]["encoding"]["color"]["scale"]
+        chart_colors = dict(zip(scale["domain"], scale["range"], strict=True))
+        nodes = json.loads(app.get("bidi_component")[0].proto.json)["categories"]
+        for node in nodes:
+            category = node["category"]
+            self.assertEqual(node["color"], chart_colors[category])
+            self.assertEqual(node["color"], original_colors[category])
+        tiles = convert_arrow_bytes_to_pandas_df(chart.proto.data.data)
+        areas = ((tiles.x1 - tiles.x0) * (tiles.y1 - tiles.y0)).tolist()
+        values = Counter()
+        for lot in lots:
+            values[lot.category] += lot.lot_amount
+        for group, area in zip(tiles.gruppo, areas):
+            self.assertAlmostEqual(area, float(values[group] / sum(values.values())))
+        self.assertAlmostEqual(sum(areas), 1)
+
+        category = tiles.iloc[0].gruppo
+        details = click_tile(chart, category)
+        self.assertIn("Centro di costo", details)
+        self.assertAlmostEqual(details["Importo (€)"].sum(), float(values[category]))
+        self.assertAlmostEqual(details["Quota"].sum(), 1)
+        picker = app.selectbox(key="anac_treemap_category_detail")
+        self.assertEqual(picker.value, category)
+        picker.set_value(tiles.iloc[1].gruppo).run()
+        chart = app.get("vega_lite_chart")[0]
+        self.assertAlmostEqual(click_tile(chart, category)["Importo (€)"].sum(), float(values[category]))
+
+        app.radio(key="anac_treemap_group").set_value("Centro di costo").run()
+        app.sidebar.radio(key="anac_measure").set_value("award_amount").run()
+        chart = app.get("vega_lite_chart")[0]
+        center = convert_arrow_bytes_to_pandas_df(chart.proto.data.data).iloc[0].gruppo
+        details = click_tile(chart, center)
+        expected = Counter()
+        for lot in lots:
+            if lot.cost_center == center and lot.award_amount is not None:
+                expected[lot.category] += lot.award_amount
+        self.assertEqual(
+            details.set_index("Categoria CPV")["Importo (€)"].to_dict(),
+            {category: float(amount) for category, amount in expected.items()},
+        )
+
+        app.sidebar.multiselect(key="anac_year").set_value([2023]).run()
+        self.assertFalse(app.get("vega_lite_chart"))
+        self.assertTrue(any("Nessun importo positivo" in info.value for info in app.info))
+
     def test_frequency_heatmap_and_procurement_share_lot_scope(self):
         app = AppTest.from_file(str(ROOT / "app.py"), default_timeout=20).run()
         app.session_state["active_view"] = "Frequenza acquisti"

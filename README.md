@@ -46,6 +46,8 @@ Set `OPENAI_API_KEY` in the server environment. The **Appalti ANAC** assistant u
 2. Follow with `Mostralo come tabella.`
 3. Ask `Sostituisci la rete con l’andamento trimestrale delle aggiudicazioni.` Use **Ripristina dashboard ANAC** to restore the baseline.
 
+To open the Analisi ANAC views below the network, ask `Mostrami dove coordinare gli acquisti`, `Confronta gara multilotto e gare a lotto unico`, or `Mostrami i fornitori che vincono insieme`. For a custom aggregate, try `Conta per trimestre i centri di costo con affidamenti diretti aggiudicati nel 2025` or `Mostrami le prime dieci coppie capofila–membro per procedure vinte insieme nel 2025`.
+
 For the bubble network, try `Aggiungi i centri di costo alla rete`, then `Nascondi i collegamenti diretti tra centri di costo e aggiudicatari` to simplify it. Use a cost centre, a CPV category, or an awardee as a filter or highlight. For example, ask `Filtra la rete sulla categoria Cultura e sport` to show the matching lots and related nodes. The network filter applies to the graph, while the dashboard totals and tables follow the sidebar.
 
 The [ANAC tool guide](docs/anac-tooling.md) covers extending the tools. Use the [ANAC plot-tool skill](skills/anac-plot-tools/SKILL.md) when designing a new chart or comparison. The assistant code, tool definitions, and [runtime instructions](dashboard_agents/anac/instructions.md) live in `dashboard_agents/anac/`.

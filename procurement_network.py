@@ -7,7 +7,16 @@ from decimal import Decimal
 from math import cos, pi, sin, sqrt, tau
 from typing import Literal
 
-from procurement import ProcurementLot
+from procurement import CPV_GROUPS, UNCLASSIFIED_CPV, ProcurementLot
+
+CATEGORY_PALETTE = (
+    "#4c78a8", "#f28e2b", "#59a14f", "#e15759", "#8e5c9e", "#8a7567", "#df75b2",
+    "#6c7889", "#a69529", "#299a9e", "#739bc4", "#bc6030", "#79a94f", "#bd525e",
+)
+CPV_CATEGORY_COLORS = {
+    category: CATEGORY_PALETTE[index % len(CATEGORY_PALETTE)]
+    for index, category in enumerate(sorted([*CPV_GROUPS, UNCLASSIFIED_CPV]))
+}
 
 AwardeeLinks = Literal["all", "category_only", "none"]
 NetworkEntity = Literal["awardee", "category", "cost_center"]
@@ -38,6 +47,7 @@ class NetworkDetails:
     links: dict[str, set[str]]
     awardee: str | None
     periods: Sequence[tuple[int, int]]
+    analysis_focus: Sequence[NetworkSelection] = ()
 
 
 def focus_lots(
@@ -118,6 +128,7 @@ def category_amounts(
         total = sum(values)
         categories.append({
             "category": category,
+            "color": CPV_CATEGORY_COLORS[category],
             "lots": len(group),
             "amount": float(total),
             "amount_label": format_amount(total) if values else "Non disponibile",
@@ -173,6 +184,7 @@ def network_data(
         amount = abs(float(node["amount"]))
         category_marks.append({
             **node, "x": x, "y": y, "z": 0.1 * sin(2 * angle),
+            "color": node.get("color", CATEGORY_PALETTE[len(category_marks) % len(CATEGORY_PALETTE)]),
             "area": 2400 * amount / max_amount or 28,
         })
 
@@ -231,14 +243,22 @@ def add_network_details(
     centers = sorted({lot.cost_center for lot in details.lots if lot.cost_center.strip()}, key=str.casefold)
     center_indices = {name: index for index, name in enumerate(centers)} if details.view.show_cost_centers else {}
     focus = details.view.focus
+    node_indices = {
+        "awardee": ("supplier", suppliers),
+        "category": ("category", categories),
+        "cost_center": ("center", center_indices),
+    }
     if focus and focus.mode == "highlight":
-        kind, indices = {
-            "awardee": ("supplier", suppliers),
-            "category": ("category", categories),
-            "cost_center": ("center", center_indices),
-        }[focus.kind]
+        kind, indices = node_indices[focus.kind]
         if focus.key in indices:
             graph["focus"] = {"kind": kind, "index": indices[focus.key]}
+    if details.analysis_focus:
+        graph["analysisFocus"] = [
+            {"kind": kind, "index": indices[target.key]}
+            for target in details.analysis_focus
+            for kind, indices in (node_indices[target.kind],)
+            if target.key in indices
+        ]
     if not center_indices:
         return
 

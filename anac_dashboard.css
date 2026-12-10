@@ -1,0 +1,196 @@
+.stApp:has(.st-key-anac_dashboard) {
+    --anac-teal: #15726e;
+    --anac-accent: #8be1d8;
+    --anac-ink: #edf5fc;
+    --anac-muted: #b6cbde;
+    --anac-page: #102339;
+    --anac-border: #38536b;
+    background: var(--anac-page);
+}
+
+.stApp:has(.st-key-anac_dashboard) [data-testid="stHeader"] {
+    background: var(--anac-page);
+}
+
+.stApp:has(.st-key-anac_dashboard) .stMainBlockContainer {
+    padding-top: 4.25rem;
+}
+
+.stApp:has(.st-key-anac_dashboard) .stElementContainer:has(#appalti-del-comune-di-genova) {
+    padding: clamp(0.9rem, 3vw, 2rem) clamp(1rem, 4vw, 2.7rem);
+    border-bottom: 1px solid var(--anac-border);
+}
+
+.stApp:has(.st-key-anac_dashboard) #appalti-del-comune-di-genova {
+    color: var(--anac-ink);
+    font-size: clamp(1.7rem, 3.5vw, 2.65rem);
+    line-height: 1.15;
+    letter-spacing: -0.025em;
+    padding: 0;
+}
+
+.stApp:has(.st-key-anac_dashboard) [data-testid="stSidebar"] {
+    background: var(--anac-page);
+    border-inline-end: 1px solid var(--anac-border);
+}
+
+.stApp:has(.st-key-anac_dashboard) [data-testid="stSidebar"] h2 {
+    color: var(--anac-ink);
+    padding-bottom: 0.6rem;
+    border-bottom: 2px solid var(--anac-border);
+}
+
+.stApp:has(.st-key-anac_dashboard) [data-testid="stSidebar"] [data-testid="stWidgetLabel"] p {
+    color: var(--anac-ink);
+    font-weight: 600;
+}
+
+.stApp:has(.st-key-anac_dashboard) [data-testid="stSidebar"] [role="group"]:has([role="combobox"]) {
+    background: var(--anac-page);
+    border-color: var(--anac-border);
+    border-radius: 0.65rem;
+}
+
+.stApp:has(.st-key-anac_dashboard) [data-testid="stSidebar"] [role="group"]:has([role="combobox"]):focus-within {
+    border-color: var(--anac-accent);
+}
+
+.stApp:has(.st-key-anac_dashboard) [role="tablist"] {
+    padding: 0.25rem;
+    gap: 0.2rem;
+    background: var(--anac-page);
+    border: 1px solid var(--anac-border);
+    border-radius: 0.75rem;
+}
+
+.stApp:has(.st-key-anac_dashboard) [role="tab"] {
+    padding: 0.45rem clamp(0.3rem, 1.4vw, 0.95rem);
+    border-radius: 0.5rem;
+    color: var(--anac-muted);
+}
+
+.stApp:has(.st-key-anac_dashboard) [role="tab"][aria-selected="true"] {
+    color: var(--anac-accent);
+    background: var(--anac-page);
+    font-weight: 650;
+}
+
+.stApp:has(.st-key-anac_dashboard) [role="tablist"]::after {
+    background: transparent;
+}
+
+.stApp:has(.st-key-anac_dashboard) [role="tab"][aria-selected="true"] > div:empty {
+    background: var(--anac-accent);
+}
+
+.st-key-anac_dashboard h3 {
+    color: var(--anac-ink);
+    letter-spacing: -0.015em;
+}
+
+.st-key-anac_dashboard [data-testid="stCaptionContainer"] p {
+    color: var(--anac-muted);
+}
+
+.st-key-anac_dashboard :is(
+    .st-key-anac_awardee_section,
+    .st-key-anac_lot_section,
+    [data-testid="stMetric"],
+    .st-key-anac_analysis_slot:has(h3, .anac-chart-loading),
+    [class*="st-key-anac_plot_"]:not(.st-key-anac_analysis_slot *)
+) {
+    min-width: 0;
+    padding: clamp(0.75rem, 2vw, 1.2rem);
+    background: var(--anac-page);
+    border: 1px solid var(--anac-border);
+    border-radius: 0.9rem;
+}
+
+.st-key-anac_dashboard [data-testid="stVegaLiteChart"] {
+    min-width: 0;
+    max-width: 100%;
+    overflow-x: auto;
+}
+
+.st-key-anac_dashboard [data-testid="stVegaLiteChart"] svg.marks {
+    /* Vega sets the chart background inline. */
+    background-color: var(--anac-page) !important;
+}
+
+.anac-chart-loading {
+    display: flex;
+    align-items: center;
+    gap: 0.8rem;
+    min-height: 3.5rem;
+    color: var(--anac-ink);
+}
+
+.anac-chart-loading span {
+    display: block;
+    font-size: 0.88rem;
+    color: var(--anac-muted);
+}
+
+.anac-chart-loading-icon {
+    flex: 0 0 1.65rem;
+    height: 1.65rem;
+    border: 3px solid var(--anac-border);
+    border-top-color: var(--anac-accent);
+    border-radius: 50%;
+}
+
+.st-key-anac_dashboard [data-testid="stMetric"] {
+    height: 100%;
+    border-top: 3px solid var(--anac-accent);
+}
+
+.st-key-anac_dashboard [data-testid="stMetricValue"] {
+    color: var(--anac-ink);
+    font-size: clamp(1.05rem, 2vw, 1.85rem);
+    font-variant-numeric: tabular-nums;
+}
+
+.st-key-anac_assistant_launcher[data-testid="stVerticalBlock"] {
+    position: fixed;
+    right: max(1rem, env(safe-area-inset-right));
+    bottom: max(1rem, env(safe-area-inset-bottom));
+    width: max-content;
+    z-index: 20;
+}
+
+.st-key-anac_assistant_launcher [data-testid="stPopoverButton"] {
+    border: 1px solid #65c5bc;
+    background: var(--anac-teal);
+    color: white;
+    border-radius: 999px;
+    padding: 0.6rem 1rem;
+    box-shadow: 0 4px 16px rgb(0 0 0 / 16%);
+}
+
+.st-key-anac_assistant_launcher [data-testid="stPopoverButton"]:hover {
+    background: #105b58;
+}
+
+@media (max-width: 40rem) {
+    .stApp:has(.st-key-anac_dashboard) .stMainBlockContainer {
+        padding-top: 3.5rem;
+    }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    .anac-chart-loading-icon {
+        animation: anac-chart-loading-spin 850ms linear infinite;
+    }
+
+    @keyframes anac-chart-loading-spin {
+        to { transform: rotate(360deg); }
+    }
+
+    .st-key-anac_dashboard [data-testid="stVegaLiteChart"] {
+        animation: anac-chart-reveal 360ms ease-out both;
+    }
+
+    @keyframes anac-chart-reveal {
+        from { opacity: 0; transform: translateY(0.35rem); }
+    }
+}

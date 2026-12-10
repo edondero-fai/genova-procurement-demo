@@ -1,7 +1,7 @@
 """GPT-6 Luna tools for changing the Appalti ANAC dashboard."""
 
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from time import monotonic
@@ -10,7 +10,7 @@ from typing import Literal
 from openai import OpenAI
 from pydantic import ValidationError
 
-from anac_queries import Aggregate, AnacData, Query, QueryError, Scope, ToolInput
+from anac_queries import Aggregate, AggregateQuery, AnacData, QueryError, Scope, ToolInput
 from procurement_network import NetworkSelection
 
 from .tools import Layout, TOOLS, TOOL_MODELS, execute_tool
@@ -30,6 +30,7 @@ class TurnEnd(ToolInput):
 def run_turn(
     client: OpenAI, prompt: str, data: AnacData, scope: Scope, current: Layout, usage: TurnUsage,
     selection: NetworkSelection | None = None, periods: Sequence[tuple[int, int]] = (),
+    *, on_tool_call: Callable[[str], None] | None = None,
 ) -> tuple[Layout, str]:
     deadline = monotonic() + TURN_SECONDS
     instructions = GUIDE.read_text(encoding="utf-8")
@@ -37,7 +38,7 @@ def run_turn(
         "request": prompt, "layout": current.context(selection), "active_sidebar_dimensions": list(scope),
     }, ensure_ascii=False)}]
     staged = replace(current, charts=current.charts.copy())
-    queries: dict[str, tuple[Query, Aggregate]] = {}
+    queries: dict[str, tuple[AggregateQuery, Aggregate]] = {}
     errors: dict[str, str] = {}
     for call_number in range(MAX_CALLS + 1):
         remaining = deadline - monotonic()
@@ -79,6 +80,8 @@ def run_turn(
             raise QueryError("L’assistente ha restituito una richiesta di strumento non valida.")
 
         call = calls[0]
+        if on_tool_call is not None:
+            on_tool_call(call.name)
         try:
             tool_result = execute_tool(
                 call.name, call.arguments, call_number + 1, data, scope, staged, queries, selection, periods,

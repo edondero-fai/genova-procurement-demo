@@ -26,6 +26,7 @@ CPV_GROUPS = {
     "Forniture, arredi e sicurezza": "18 19 31 35 38 39",
     "Altri servizi": "98",
 }
+UNCLASSIFIED_CPV = "CPV non classificato"
 CATEGORY_BY_DIVISION = {
     division: category for category, divisions in CPV_GROUPS.items() for division in divisions.split()
 }
@@ -51,7 +52,7 @@ class ProcurementLot:
 
     @property
     def category(self) -> str:
-        return CATEGORY_BY_DIVISION.get(self.cpv_code[:2], "CPV non classificato")
+        return CATEGORY_BY_DIVISION.get(self.cpv_code[:2], UNCLASSIFIED_CPV)
 
 
 FIELDS = {

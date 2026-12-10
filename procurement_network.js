@@ -1,17 +1,15 @@
-const colors = [
-    "#4c78a8", "#f28e2b", "#59a14f", "#e15759", "#8e5c9e", "#8a7567", "#df75b2",
-    "#6c7889", "#a69529", "#299a9e", "#739bc4", "#bc6030", "#79a94f", "#bd525e",
-];
 const namespace = "http://www.w3.org/2000/svg";
 const radians = Math.PI / 180;
 const viewKey = Symbol.for("genova.anac.networkView");
+const initialCategoryCount = 4;
 
 export default function ({ parentElement, data, setStateValue }) {
     const graph = parentElement.querySelector("svg");
     const legend = parentElement.querySelector(".network-legend");
-    const rotation = parentElement.querySelector(".network-controls input");
-    const degrees = parentElement.querySelector(".network-controls output");
-    const reset = parentElement.querySelector(".network-controls button");
+    const viewControls = parentElement.querySelector(".network-view-controls");
+    const rotation = viewControls.querySelector("input");
+    const degrees = viewControls.querySelector("output");
+    const reset = viewControls.querySelector("button");
     const details = parentElement.querySelector(".network-selection");
     const scrubber = parentElement.querySelector(".network-quarter");
     const periodLabel = parentElement.querySelector(".network-period");
@@ -21,12 +19,26 @@ export default function ({ parentElement, data, setStateValue }) {
     const trendPlot = trend.querySelector("svg");
     const trendLabel = trend.querySelector("figcaption");
     const purchaseDetails = parentElement.querySelector(".network-purchase-details");
+    const shell = parentElement.querySelector(".network-shell");
+    const stage = parentElement.querySelector(".network-stage");
+    const ranking = parentElement.querySelector(".network-ranking");
+    const rankingList = ranking.querySelector("ol");
+    const rankingToggle = ranking.querySelector(".network-ranking-toggle");
+    if (data.landing) {
+        shell.classList.add("network-landing");
+        shell.insertBefore(scrubber.closest(".network-timeline"), stage);
+        shell.insertBefore(viewControls, details);
+        shell.querySelector(".network-key").hidden = false;
+        shell.querySelector(".network-key-center").hidden = !data.centers?.length;
+        ranking.hidden = false;
+        ranking.querySelector("p").textContent = data.amountLabel;
+    }
     legend.hidden = !data.purchaseFrequency;
     const periods = data.timeline;
     const maxAmount = Math.max(1, ...periods.flatMap(period =>
         period.categories.filter(Boolean).map(row => Math.abs(row.amount))));
     const maxWins = periods.reduce((maximum, period) => Math.max(maximum, ...period.suppliers), 1);
-    const integer = new Intl.NumberFormat("it-IT");
+    const integer = new Intl.NumberFormat("it-IT", data.landing ? { useGrouping: "always" } : {});
     const compactAmount = new Intl.NumberFormat("it-IT", { notation: "compact", maximumFractionDigits: 2 });
     const euro = new Intl.NumberFormat("it-IT", { style: "currency", currency: "EUR" });
     scrubber.max = periods.length;
@@ -46,11 +58,10 @@ export default function ({ parentElement, data, setStateValue }) {
     }
 
     const categories = data.categories.map((row, index) => {
-        const color = colors[index % colors.length];
         if (data.purchaseFrequency) {
             const item = document.createElement("li");
             const swatch = document.createElement("span");
-            swatch.style.backgroundColor = color;
+            swatch.style.backgroundColor = row.color;
             item.append(swatch, row.category);
             legend.append(item);
         }
@@ -58,7 +69,6 @@ export default function ({ parentElement, data, setStateValue }) {
             ...row,
             categoryIndex: index,
             selection: { kind: "category", key: row.category },
-            color,
             mark: element("circle", {
                 "stroke-width": 1, "data-category": index,
             }, row.category),
@@ -69,7 +79,7 @@ export default function ({ parentElement, data, setStateValue }) {
             ...row,
             supplierIndex: index,
             selection: { kind: "awardee", key: row.key },
-            mark: element("circle", { fill: "#64748b", "data-supplier": index }, row.name),
+            mark: element("circle", { fill: data.landing ? "var(--network-supplier)" : "#64748b", "data-supplier": index }, row.name),
         };
     });
     const centers = (data.centers ?? []).map((row, index) => {
@@ -77,7 +87,7 @@ export default function ({ parentElement, data, setStateValue }) {
             ...row,
             centerIndex: index,
             selection: { kind: "cost_center", key: row.name },
-            mark: element("circle", { fill: "#7551b5", "data-center": index }, row.name),
+            mark: element("circle", { fill: data.landing ? "var(--network-center)" : "#7551b5", "data-center": index }, row.name),
         };
     });
     const nodes = [...suppliers, ...centers, ...categories];
@@ -94,12 +104,15 @@ export default function ({ parentElement, data, setStateValue }) {
         mark: element("line", { class: "network-link network-center-link" }, centers[center].name),
     }));
     const allEdges = [...edges, ...centerEdges];
-    const focused = data.focus && { center: centers, category: categories, supplier: suppliers }[data.focus.kind][data.focus.index];
+    const nodeGroups = { center: centers, category: categories, supplier: suppliers };
+    const focusTargets = data.analysisFocus?.length ? data.analysisFocus : data.focus ? [data.focus] : [];
+    const focused = focusTargets.map(({ kind, index }) => nodeGroups[kind][index]);
     graph.replaceChildren(...allEdges.map(edge => edge.mark), ...nodes.map(node => node.mark));
 
     const page = parentElement.ownerDocument;
     const previousView = data.purchaseFrequency ? undefined : page[viewKey];
     let { yaw = 0, pitch = 0, zoom = 1, panX = 0, panY = 0 } = previousView ?? {};
+    let rankingExpanded = previousView?.rankingExpanded ?? false;
     if (previousView) rotation.value = previousView.rotation;
     const restoredSelection = nodes.find(({ selection }) =>
         selection.kind === data.selection?.kind && selection.key === data.selection?.key);
@@ -288,13 +301,12 @@ export default function ({ parentElement, data, setStateValue }) {
 
         for (const node of categories) {
             const row = period ? period.categories[node.categoryIndex] : node;
-            node.visible = Boolean(row);
-            node.mark.style.display = node.visible ? "" : "none";
+            const area = row ? (period ? 2400 * Math.abs(row.amount) / maxAmount || 28 : row.area) : 0;
+            updateBubble(node, Boolean(row), area);
             if (row) {
-                const area = period ? 2400 * Math.abs(row.amount) / maxAmount || 28 : row.area;
-                node.mark.setAttribute("r", Math.sqrt(area / Math.PI));
                 node.mark.setAttribute("fill", row.amount === 0 ? "none" : node.color);
-                node.mark.setAttribute("stroke", row.amount === 0 ? "#758398" : "#ffffff");
+                node.mark.setAttribute("stroke", row.amount === 0
+                    ? (data.landing ? "var(--network-supplier)" : "#758398") : "#ffffff");
                 node.summary = `${node.category} · ${data.amountLabel}: ${row.amount_label}`;
                 if (!data.purchaseFrequency) {
                     node.summary += ` · Lotti: ${row.lots} · Con importo: ${row.reported}`;
@@ -306,20 +318,16 @@ export default function ({ parentElement, data, setStateValue }) {
         }
         for (const node of suppliers) {
             const wins = period ? period.suppliers[node.supplierIndex] : node.wins;
-            node.visible = wins > 0;
-            node.mark.style.display = node.visible ? "" : "none";
             const area = period ? 460 * wins / maxWins : node.area;
-            node.mark.setAttribute("r", Math.sqrt(area / Math.PI));
+            updateBubble(node, wins > 0, area);
             const label = wins ? `Lotti aggiudicati: ${wins}` : "Nessun lotto collegato nel trimestre";
             node.summary = `${node.name} · ${label}`;
             node.mark.firstChild.textContent = node.summary;
         }
         for (const node of centers) {
             const lots = period ? period.centers[node.centerIndex] : node.lots;
-            node.visible = lots > 0;
-            node.mark.style.display = node.visible ? "" : "none";
             const area = 36 + (node.area - 36) * lots / node.lots;
-            node.mark.setAttribute("r", Math.sqrt(area / Math.PI));
+            updateBubble(node, lots > 0, area);
             node.summary = `${node.name} · Lotti pubblicati: ${integer.format(lots)}`;
             node.mark.firstChild.textContent = node.summary;
         }
@@ -327,11 +335,52 @@ export default function ({ parentElement, data, setStateValue }) {
             const counts = index < edges.length ? period?.edges : period?.centerEdges;
             const lots = counts ? counts[index < edges.length ? index : index - edges.length] : edge.lots;
             edge.visible = lots > 0;
-            edge.mark.style.display = edge.visible ? "" : "none";
+            if (data.landing) edge.mark.classList.toggle("network-inactive", !edge.visible);
+            else edge.mark.style.display = edge.visible ? "" : "none";
             edge.mark.firstChild.textContent = `${edge.source.name ?? edge.source.category} · ${edge.target.name ?? edge.target.category}\nLotti collegati: ${integer.format(lots)}`;
         }
+        if (data.landing) showRanking(period);
         highlight(selected, true);
         showTrend();
+    }
+
+    function updateBubble(node, visible, area) {
+        node.visible = visible;
+        node.mark.setAttribute("r", Math.sqrt((visible ? area : 0) / Math.PI));
+        if (data.landing) node.mark.classList.toggle("network-inactive", !visible);
+        else node.mark.style.display = visible ? "" : "none";
+    }
+
+    function showRanking(period) {
+        const ranked = categories.filter(node => node.visible).map(node => ({
+            node, row: period ? period.categories[node.categoryIndex] : node,
+        })).sort((a, b) => b.row.amount - a.row.amount);
+        const visible = rankingExpanded ? ranked : ranked.slice(0, initialCategoryCount);
+        rankingList.replaceChildren(...visible.map(({ node, row }) => {
+            const item = document.createElement("li");
+            const button = document.createElement("button");
+            button.type = "button";
+            button.dataset.category = node.categoryIndex;
+            button.setAttribute("aria-pressed", node === selected);
+            const swatch = document.createElement("span");
+            if (row.amount === 0) swatch.className = "network-swatch-empty";
+            else swatch.style.backgroundColor = node.color;
+            const name = document.createElement("span");
+            name.className = "network-ranking-name";
+            name.textContent = node.category;
+            const amount = document.createElement("strong");
+            amount.textContent = row.amount_label;
+            button.append(swatch, name, amount);
+            item.append(button);
+            return item;
+        }));
+        rankingList.hidden = ranked.length === 0;
+        rankingToggle.hidden = ranked.length <= initialCategoryCount;
+        rankingToggle.setAttribute("aria-expanded", rankingExpanded);
+        rankingToggle.textContent = rankingExpanded ? "Mostra meno" : "Mostra altri";
+        ranking.querySelector("h3").textContent = ranked.length
+            ? (rankingExpanded ? "Categorie di spesa" : "Categorie principali")
+            : "Nessuna categoria nel trimestre";
     }
 
     function pause() {
@@ -396,7 +445,8 @@ export default function ({ parentElement, data, setStateValue }) {
     function saveView() {
         if (!data.purchaseFrequency) {
             page[viewKey] = {
-                yaw, pitch, zoom, panX, panY, rotation: rotation.value, quarter: periods[quarter - 1]?.label,
+                yaw, pitch, zoom, panX, panY, rankingExpanded, rotation: rotation.value,
+                quarter: periods[quarter - 1]?.label,
             };
         }
     }
@@ -425,23 +475,26 @@ export default function ({ parentElement, data, setStateValue }) {
     function highlight(node = selected, refresh = false) {
         if (!refresh && node === highlighted) return;
         highlighted = node;
-        const activeFocus = focused?.visible ? focused : null;
-        const related = new Set([activeFocus, node]);
+        for (const button of rankingList.querySelectorAll("button")) {
+            button.setAttribute("aria-pressed", categories[button.dataset.category] === selected);
+        }
+        const activeFocus = new Set(focused.filter(candidate => candidate.visible));
+        const related = new Set([...activeFocus, node]);
         for (const { source, target, mark, visible } of allEdges) {
-            const connected = source === activeFocus || target === activeFocus;
+            const connected = activeFocus.has(source) || activeFocus.has(target);
             const hovered = source === node || target === node;
             mark.classList.toggle("highlighted", hovered);
             mark.classList.toggle("network-focused-link", connected);
-            mark.classList.toggle("network-muted", Boolean(activeFocus) && !connected && !hovered);
+            mark.classList.toggle("network-muted", activeFocus.size > 0 && !connected && !hovered);
             if (visible && (connected || hovered)) {
                 related.add(source);
                 related.add(target);
             }
         }
-        if (focused) {
+        if (focused.length) {
             for (const candidate of nodes) {
-                candidate.mark.classList.toggle("network-muted", Boolean(activeFocus) && !related.has(candidate));
-                candidate.mark.classList.toggle("network-focus-node", candidate === activeFocus);
+                candidate.mark.classList.toggle("network-muted", activeFocus.size > 0 && !related.has(candidate));
+                candidate.mark.classList.toggle("network-focus-node", activeFocus.has(candidate));
             }
         }
     }
@@ -451,7 +504,7 @@ export default function ({ parentElement, data, setStateValue }) {
         selected?.mark.classList.remove("selected-node");
         selected = node;
         selected?.mark.classList.add("selected-node");
-        highlight();
+        highlight(selected, changed);
         showTrend();
         if (changed && notify && !data.purchaseFrequency) {
             setStateValue("selection", node?.selection ?? null);
@@ -498,6 +551,21 @@ export default function ({ parentElement, data, setStateValue }) {
         });
     }
     on(graph, "pointerleave", () => highlight());
+    on(ranking, "focusin", pause);
+    on(rankingToggle, "click", () => {
+        pause();
+        rankingExpanded = !rankingExpanded;
+        saveView();
+        showRanking(periods[quarter - 1]);
+        if (rankingExpanded) rankingList.querySelectorAll("button")[initialCategoryCount]?.focus();
+    });
+    on(rankingList, "click", event => {
+        const button = event.target.closest("button");
+        if (button) {
+            const node = categories[button.dataset.category];
+            select(selected === node ? null : node);
+        }
+    });
     on(graph, "wheel", event => {
         event.preventDefault();
         zoom = Math.max(0.65, Math.min(4, zoom * Math.exp(-event.deltaY * 0.0015)));

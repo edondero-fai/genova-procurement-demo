@@ -6,34 +6,47 @@ import os
 import sqlite3
 from collections import Counter, defaultdict
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
+from itertools import accumulate
 from pathlib import Path
 
 import altair as alt
 import streamlit as st
 from openai import OpenAI, OpenAIError
 from pydantic import ValidationError
+from streamlit.delta_generator import DeltaGenerator
 
 from dashboard_agents.anac.agent import MODEL, run_turn
 from dashboard_agents.anac.tools import (
-    NETWORK, ChartSpec as AnacChartSpec, Layout as AnacLayout, UpdateNetworkDetail, chart_shape,
+    ANALYSIS_SLOT, NETWORK, ChartSpec as AnacChartSpec, Layout as AnacLayout, UpdateNetworkDetail, chart_shape,
+    overlay_amount_result,
 )
 from dashboard_agents.anac.usage import USD_SCALE, TurnUsage, save_usage, usage_history
 from anac_queries import (
+    ANALYSIS_YEARS,
     DIMENSION_LABELS as ANAC_DIMENSIONS,
     METRIC_LABELS as ANAC_METRICS,
     MONEY as ANAC_MONEY,
+    PROCEDURE_LOT_STRUCTURES,
     TIME as ANAC_TIME,
+    Aggregate,
     AnacData,
     QueryError,
     Scope as AnacScope,
+    SupplierTeam,
+    TopCostCenterTrend,
     aggregate_anac,
+    query_scope,
+    rank_supplier_teams,
+    supplier_team_lots,
     trend_rows,
 )
 from pilot import PILOT_FILES, PilotLot, purchase_network, read_pilot
 from procurement import ProcurementLot, read_awardees, read_procurement, supply_lot_comparisons, winning_pairs
 from procurement_network import (
+    CPV_CATEGORY_COLORS,
     NetworkDetails,
     NetworkSelection,
     NetworkView,
@@ -61,7 +74,7 @@ ANAC_MEASURES = {
 VIEW_INPUTS = {
     "Appalti ANAC": (
         "anac_year", "anac_period", "anac_type", "anac_center", "anac_category", "anac_cpv",
-        "anac_awarded", "anac_awardee", "anac_measure",
+        "anac_awarded", "anac_awardee", "anac_measure", "anac_treemap_group",
     ),
     "Analisi ANAC": (
         "insights_cpv", "insights_coordination_period", "insights_procedure_center", "insights_procedure",
@@ -146,13 +159,28 @@ def procurement_component():
     return st.components.v2.component(
         "anac_network",
         html="""
-        <div class="network-controls">
+        <div class="network-shell">
+        <ul class="network-key" aria-label="Come leggere la rete" hidden>
+            <li><span class="network-swatch-category"></span>Categorie · importo</li>
+            <li><span class="network-swatch-supplier"></span>Aggiudicatari · lotti vinti</li>
+            <li class="network-key-center" hidden><span class="network-swatch-center"></span>Centri di costo · lotti</li>
+        </ul>
+        <div class="network-controls network-view-controls">
             <label>Rotazione (°) <input type="range" min="0" max="360" value="0" step="1"></label>
             <output>0°</output>
             <button type="button">Ripristina vista</button>
         </div>
-        <svg class="network-viewport" tabindex="0" role="group"
-            aria-label="Rete ANAC. Clicca su una bolla per selezionarla. Trascina o usa le frecce per ruotare."></svg>
+        <div class="network-stage">
+            <svg class="network-viewport" tabindex="0" role="group"
+                aria-label="Rete ANAC. Clicca su una bolla per selezionarla. Trascina o usa le frecce per ruotare."></svg>
+            <aside class="network-ranking" aria-label="Categorie di spesa" hidden>
+                <h3>Categorie principali</h3>
+                <p></p>
+                <ol id="network-ranked-categories"></ol>
+                <button type="button" class="network-ranking-toggle"
+                    aria-expanded="false" aria-controls="network-ranked-categories" hidden>Mostra altri</button>
+            </aside>
+        </div>
         <div class="network-controls network-timeline">
             <button type="button" class="network-play">Riproduci</button>
             <label>Trimestre <input class="network-quarter" type="range" min="0" value="0" step="1"></label>
@@ -166,6 +194,7 @@ def procurement_component():
         </figure>
         <div class="network-purchase-details" hidden></div>
         <ul class="network-legend" aria-label="Famiglie di acquisto" hidden></ul>
+        </div>
         """,
         css=(ROOT / "procurement_network.css").read_text(encoding="utf-8"),
         js=(ROOT / "procurement_network.js").read_text(encoding="utf-8"),
@@ -176,9 +205,9 @@ def show_procurement_chart(
     lots: Sequence[ProcurementLot], counts: Counter[tuple[str, str]], names: dict[str, str], measure: str,
     links: dict[str, set[str]], awardee: str | None, periods: Sequence[tuple[int, int]], last_publication: str,
     view: NetworkView, selection: NetworkSelection | None, detail: UpdateNetworkDetail | None,
+    analysis_focus: Sequence[NetworkSelection] = (),
 ) -> None:
-    st.subheader("Rete di categorie, centri di costo e aggiudicatari" if view.show_cost_centers
-                 else "Rete di categorie e aggiudicatari")
+    st.subheader("La rete degli appalti")
     focus = view.focus
     if focus:
         label = names.get(focus.key, "Aggiudicatario") if focus.kind == "awardee" else focus.key
@@ -189,14 +218,7 @@ def show_procurement_chart(
                 st.info("Nessun lotto nella rete per il focus e i filtri attuali.")
                 return
             counts = awardee_counts(lots, links, awardee)
-    st.caption(
-        "Le bolle colorate rappresentano le categorie e quelle scure gli aggiudicatari. "
-        "L’area delle bolle degli aggiudicatari indica quanti lotti (CIG) hanno vinto. "
-        "Clicca su una bolla per selezionarla. Trascina per ruotare o inclinare la rete."
-    )
-    if view.show_cost_centers:
-        st.caption("Le bolle viola rappresentano i centri di costo. La dimensione indica il numero di lotti. "
-                   "I collegamenti con categorie e aggiudicatari si basano sui lotti in comune.")
+    st.caption("Esplora i legami tra categorie e aggiudicatari. Riproduci i trimestri per vedere come cambiano.")
     if view.awardee_links == "none":
         st.caption("Collegamenti agli aggiudicatari nascosti.")
     elif view.awardee_links == "category_only" and view.show_cost_centers:
@@ -214,10 +236,14 @@ def show_procurement_chart(
     categories = category_amounts(lots, measure, euro)
     graph = network_data(
         categories, counts, names, ANAC_MEASURES[measure], snapshots,
-        details=NetworkDetails(view, lots, links, awardee, periods) if view != NetworkView() else None,
+        details=NetworkDetails(view, lots, links, awardee, periods, analysis_focus)
+        if view != NetworkView() or analysis_focus else None,
     )
     if focus and focus.mode == "highlight" and "focus" not in graph:
         st.info("Il nodo in evidenza non è presente con i filtri attuali.")
+    if analysis_focus and not graph.get("analysisFocus"):
+        st.info("La selezione dell’analisi non è presente nella rete con i filtri attuali.")
+    graph["landing"] = True
     graph["coverage"] = coverage(lots, links)
     graph["selection"] = None
     if selection and (selected_lots := selected_network_lots(lots, links, awardee, view, selection)):
@@ -239,11 +265,130 @@ def show_procurement_chart(
             }
     procurement_component()(data=graph, key="anac_network", on_selection_change=lambda: None)
     st.caption(
-        f"Trimestri per data di pubblicazione del lotto. Ultima pubblicazione nell’export: {last_publication}. "
-        "Il cursore aggiorna la rete. Totali e tabelle seguono i filtri della barra laterale."
+        f"Fonte ANAC · Ultima pubblicazione nell’export: {last_publication}. "
+        "Il trimestre aggiorna la rete. I totali qui sotto seguono i filtri laterali."
     )
     if measure == "award_amount" or any(node["amount"] == 0 for node in categories):
         st.caption("Il contorno indica un importo nullo o assente. Passa sul punto per leggere il valore.")
+
+
+def treemap_tiles(
+    groups: list[tuple[str, Decimal]], left: float = 0, top: float = 0,
+    right: float = 1, bottom: float = 1,
+) -> list[dict]:
+    """Partition sorted positive totals into tiles sized by their share."""
+    if len(groups) == 1:
+        group, amount = groups[0]
+        return [{"gruppo": group, "importo": euro(amount), "x0": left, "y0": top, "x1": right, "y1": bottom}]
+
+    cumulative = list(accumulate(amount for _, amount in groups))
+    total = cumulative[-1]
+    split = min(range(1, len(groups)), key=lambda index: abs(2 * cumulative[index - 1] - total))
+    fraction = float(cumulative[split - 1] / total)
+    if (right - left) * 900 >= (bottom - top) * 400:
+        middle = left + (right - left) * fraction
+        return (
+            treemap_tiles(groups[:split], left, top, middle, bottom)
+            + treemap_tiles(groups[split:], middle, top, right, bottom)
+        )
+    middle = top + (bottom - top) * fraction
+    return (
+        treemap_tiles(groups[:split], left, top, right, middle)
+        + treemap_tiles(groups[split:], left, middle, right, bottom)
+    )
+
+
+def show_expense_treemap(lots: Sequence[ProcurementLot], measure: str) -> None:
+    st.subheader("Mappa delle spese")
+    group_by = st.radio(
+        "Raggruppa per", ("Categoria CPV", "Centro di costo"), horizontal=True, key="anac_treemap_group",
+    )
+    by_category = group_by == "Categoria CPV"
+    detail_dimension = "Centro di costo" if by_category else "Categoria CPV"
+    amount_label = ANAC_MEASURES[measure]
+    breakdown: dict[str, dict[str, Decimal]] = defaultdict(lambda: defaultdict(Decimal))
+    for lot in lots:
+        amount = getattr(lot, measure)
+        if amount is not None:
+            center = cost_center_label(lot.cost_center)
+            group, detail = (lot.category, center) if by_category else (center, lot.category)
+            breakdown[group][detail] += amount
+
+    totals = {group: sum(parts.values()) for group, parts in breakdown.items()}
+    groups = sorted(
+        ((group, total) for group, total in totals.items() if total > 0),
+        key=lambda entry: (-entry[1], entry[0]),
+    )
+    if not groups:
+        st.info(f"{amount_label} · Nessun importo positivo per i filtri selezionati.")
+        return
+
+    st.caption(f"{amount_label} · Clicca un rettangolo per vedere la composizione per {detail_dimension.lower()}.")
+    view_key = f"anac_treemap_{'category' if by_category else 'center'}"
+    detail_key = f"{view_key}_detail"
+    revision_key = f"{view_key}_revision"
+    revision = st.session_state.get(revision_key, 0)
+    chart_key = f"{view_key}_{revision}" if revision else view_key
+
+    def reset_tile_selection() -> None:
+        # A picker change lets the previously clicked tile fire a new selection.
+        st.session_state[revision_key] = revision + 1
+
+    def select_tile() -> None:
+        selected = st.session_state[chart_key].selection.tile
+        if selected:
+            st.session_state[detail_key] = selected[0]["gruppo"]
+
+    selection = alt.selection_point(name="tile", fields=["gruppo"], toggle=False, clear=False)
+    if by_category:
+        color_scale = alt.Scale(domain=list(CPV_CATEGORY_COLORS), range=list(CPV_CATEGORY_COLORS.values()))
+        dark_categories = [
+            category for category, color in CPV_CATEGORY_COLORS.items() if color in {"#4c78a8", "#8e5c9e", "#bd525e"}
+        ]
+        label_color = alt.condition(
+            alt.FieldOneOfPredicate(field="gruppo", oneOf=dark_categories), alt.value("#ffffff"), alt.value("#000000"),
+        )
+    else:
+        color_scale = alt.Scale(range=["#14645f", "#235575", "#36567c", "#14697e", "#326460", "#414c75"])
+        label_color = alt.value("#ffffff")
+    chart = alt.Chart(alt.Data(values=treemap_tiles(groups)), description=f"{amount_label} per {group_by.lower()}")
+    chart = chart.encode(
+        x=alt.X("x0:Q", scale=alt.Scale(domain=[0, 1], nice=False), axis=None),
+        y=alt.Y("y0:Q", scale=alt.Scale(domain=[1, 0], nice=False), axis=None),
+        tooltip=[alt.Tooltip("gruppo:N", title=group_by), alt.Tooltip("importo:N", title=amount_label)],
+    )
+    tiles = chart.mark_rect(cursor="pointer", stroke="#edf3f7", strokeWidth=1.5).encode(
+        x2="x1:Q",
+        y2="y1:Q",
+        color=alt.Color("gruppo:N", legend=None, scale=color_scale),
+    ).add_params(selection)
+    labels = chart.transform_filter("height * (datum.y1 - datum.y0) >= 26 && width * (datum.x1 - datum.x0) >= 44").mark_text(
+        align="left", baseline="top", dx=8, dy=7,
+        limit=alt.ExprRef(expr="width * (datum.x1 - datum.x0) - 16"),
+    ).encode(text="gruppo:N", color=label_color)
+    st.altair_chart(
+        (tiles + labels).properties(height=400).configure_view(stroke=None),
+        width="stretch", on_select=select_tile, selection_mode="tile", key=chart_key,
+    )
+    group = st.selectbox(
+        "Gruppo da esplorare", [group for group, _ in groups], index=None,
+        placeholder="Seleziona un gruppo", key=detail_key, on_change=reset_tile_selection,
+    )
+    if group is not None:
+        total = totals[group]
+        st.markdown("#### Composizione delle spese")
+        st.caption(f"{group} · {euro(total)}")
+        st.dataframe(
+            [
+                {detail_dimension: detail, "Importo (€)": float(amount), "Quota": float(amount / total)}
+                for detail, amount in sorted(breakdown[group].items(), key=lambda entry: (-entry[1], entry[0]))
+            ],
+            column_config={
+                "Importo (€)": st.column_config.NumberColumn(format="%.2f"),
+                "Quota": st.column_config.NumberColumn(format="percent"),
+            },
+            hide_index=True,
+        )
 
 
 def show_awardee_categories(
@@ -311,7 +456,7 @@ def show_anac_usage(path: Path) -> None:
 
 def show_anac_assistant(
     data: AnacData, scope: AnacScope, layout: AnacLayout, selection: NetworkSelection | None,
-    periods: Sequence[tuple[int, int]],
+    periods: Sequence[tuple[int, int]], progress: DeltaGenerator,
 ) -> AnacLayout:
     enabled = bool(os.getenv("OPENAI_API_KEY"))
     usage_path = Path(os.getenv("ANAC_USAGE_DB") or ROOT / ".anac-usage.sqlite3")
@@ -328,22 +473,50 @@ def show_anac_assistant(
         if not prompt.strip():
             st.warning("Descrivi la vista o la modifica che vuoi ottenere.")
         else:
+            st.chat_message("user").text(prompt.strip())
+            feedback = st.chat_message("assistant").empty()
+            status = feedback.status("Analisi della richiesta…")
+
+            def show_plot_progress(label: str) -> None:
+                progress.html(f"""
+                    <div class="anac-chart-loading" role="status">
+                        <div class="anac-chart-loading-icon" aria-hidden="true"></div>
+                        <div><strong>Preparazione della vista ANAC</strong><span>{label}</span></div>
+                    </div>
+                """)
+
+            show_plot_progress("Analisi della richiesta…")
+
+            def show_tool_progress(tool_name: str) -> None:
+                label = (
+                    "Elaborazione dei dati ANAC…" if tool_name.startswith("query_")
+                    else "Preparazione delle modifiche alla vista…"
+                )
+                status.update(label=label)
+                show_plot_progress(label)
+
             started = datetime.now(UTC)
             usage = TurnUsage()
             completed = False
             try:
-                with st.spinner("Aggiornamento della vista ANAC…"):
-                    with OpenAI(max_retries=0) as client:
-                        layout, message = run_turn(client, prompt.strip(), data, scope, layout, usage, selection, periods)
-                    completed = True
-                    st.session_state.anac_layout = layout
-                st.text(message)
+                with OpenAI(max_retries=0) as client:
+                    updated_layout, message = run_turn(
+                        client, prompt.strip(), data, scope, layout, usage, selection, periods,
+                        on_tool_call=show_tool_progress,
+                    )
+                completed = True
+                st.session_state.anac_layout = updated_layout
+                if updated_layout != layout:
+                    status.update(label=message, state="complete")
+                else:
+                    feedback.text(message)
+                layout = updated_layout
             except QueryError as error:
-                st.warning(str(error))
+                feedback.warning(str(error))
             except ValidationError:
-                st.warning("L’assistente ANAC ha restituito una risposta non valida. Riformula la richiesta.")
+                feedback.warning("L’assistente ANAC ha restituito una risposta non valida. Riformula la richiesta.")
             except (OpenAIError, OSError):
-                st.error("Assistente ANAC non disponibile. Controlla la configurazione e riprova.")
+                feedback.error("Assistente ANAC non disponibile. Controlla la configurazione e riprova.")
             finally:
                 try:
                     save_usage(usage_path, started, MODEL, completed, usage)
@@ -351,7 +524,8 @@ def show_anac_assistant(
                     logger.exception("Could not save ANAC assistant usage")
                     st.warning("Non è stato possibile registrare i consumi di questa richiesta.")
     show_anac_usage(usage_path)
-    if (layout.charts or layout.network_measure or layout.network_view != NetworkView() or layout.network_detail) and st.button(
+    if (layout.charts or layout.analysis or layout.network_measure
+            or layout.network_view != NetworkView() or layout.network_detail) and st.button(
         "Ripristina dashboard ANAC", key="anac_reset",
     ):
         st.session_state.pop("anac_layout", None)
@@ -362,42 +536,113 @@ def show_anac_assistant(
 def anac_dimension_label(dimension: str, value: str) -> str:
     if dimension == "quarter":
         return display_period(value)
+    if dimension == "procedure_lot_structure":
+        return PROCEDURE_LOT_STRUCTURES[value]
     return value or "Non indicato"
 
 
-def show_anac_aggregate(chart_id: str, spec: AnacChartSpec, data: AnacData, scope: AnacScope) -> None:
+def anac_overlay_chart(
+    records: list[dict], dimensions: list[str], *, time_axis: bool, count_label: str, amount_label: str,
+) -> alt.LayerChart:
+    group_label = dimensions[0]
+    if len(dimensions) == 2:
+        group_label = "Gruppo"
+        records = [
+            {**record, group_label: " · ".join(record[dimension] for dimension in dimensions)}
+            for record in records
+        ]
+    labels = [record[group_label] for record in records]
+    base = alt.Chart(alt.Data(values=records)).encode(
+        x=alt.X(
+            field=group_label, type="ordinal", sort=labels, title=None,
+            axis=alt.Axis(labelAngle=0 if len(labels) <= 6 else -35, labelOverlap="greedy", labelLimit=100),
+        ),
+        tooltip=[
+            *(alt.Tooltip(field=dimension, type="nominal") for dimension in dimensions),
+            alt.Tooltip(field=count_label, type="quantitative", format=",d"),
+            alt.Tooltip(field=amount_label, type="quantitative", format=",.2f"),
+        ],
+    )
+    counts = base.mark_bar(color="#2563eb", opacity=0.78, size=32).encode(y=alt.Y(
+        field=count_label, type="quantitative", title=f"{count_label} · barre",
+        scale=alt.Scale(zero=True), axis=alt.Axis(tickMinStep=1, format="d"),
+    ))
+    amounts = (
+        base.mark_line(point=True, color="#b45309", invalid="break-paths-show-domains")
+        if time_axis else base.mark_point(color="#b45309", size=125, filled=True, shape="diamond")
+    ).encode(y=alt.Y(
+        field=amount_label, type="quantitative", title=f"{amount_label} · {'linea' if time_axis else 'rombi'}",
+        scale=alt.Scale(zero=True), axis=alt.Axis(orient="right", grid=False, format=".3~s"),
+    ))
+    return (counts + amounts).resolve_scale(y="independent").properties(height=340)
+
+
+def show_anac_aggregate(
+    chart_id: str, spec: AnacChartSpec, data: AnacData, scope: AnacScope,
+) -> Aggregate | None:
     query = spec.query
     metric = ANAC_METRICS[query.metric]
     money = query.metric in ANAC_MONEY
     unit_label = f"{metric} (€)" if money else metric
+    amount_label = f"{ANAC_METRICS[spec.overlay_amount]} (€)" if spec.overlay_amount else None
+    display_measure = f"{metric} e {ANAC_METRICS[spec.overlay_amount].lower()}" if spec.overlay_amount else metric
     dimensions = [ANAC_DIMENSIONS[key] for key in query.group_by]
-    title = f"{metric} per {' e '.join(label.lower() for label in dimensions)}" if dimensions else metric
+    title = f"{display_measure} per {' e '.join(label.lower() for label in dimensions)}" if dimensions else display_measure
+    if query.metric == "cost_center_count" and query.group_by == ["quarter"]:
+        title = "Centri di costo per trimestre"
     st.subheader(title)
+    amount_result = None
     try:
         result = aggregate_anac(data, scope, query)
         result.require_values(query)
         cardinalities = result.cardinalities(query)
-        chart_shape(query, spec.kind, cardinalities)
+        if spec.overlay_amount:
+            amount_result = overlay_amount_result(data, scope, query, result, spec.overlay_amount)
+        else:
+            chart_shape(query, spec.kind, cardinalities)
     except QueryError as error:
         st.info(str(error))
         return
+    if result.cost_center:
+        label = "Centro di costo con il totale più alto" if isinstance(query, TopCostCenterTrend) else "Centro di costo"
+        st.caption(f"{label} · {result.cost_center}")
     if result.overrides:
         filters = [f"{label} · {', '.join(values) if values else 'tutti'}" for label, values in result.overrides]
         st.caption("Filtri della richiesta · " + " · ".join(filters))
+    if "procedure_lot_structure" in query.group_by:
+        coverage_note = "La struttura si basa sui CIG distinti per numero di gara negli export ANAC disponibili."
+        if result.lots_without_procedure:
+            coverage_note += f" Lotti esclusi perché senza numero di gara: {italian_number(result.lots_without_procedure)}."
+        st.caption(coverage_note)
+        if query.metric == "procedure_count" and ANAC_TIME.intersection(query.group_by):
+            st.caption("Una gara con lotti pubblicati in più periodi è conteggiata in ciascuno di quei periodi.")
     if spec.kind == "metric":
         value = result.rows[0][1]
         st.metric(unit_label, euro(value) if money else italian_number(value))
     else:
-        rows = trend_rows(result, query) if spec.kind == "line" else result.rows
+        time_overlay = spec.kind == "overlay" and len(dimensions) == 1 and query.group_by[0] in ANAC_TIME
+        rows = trend_rows(result, query) if spec.kind == "line" or time_overlay else result.rows
         records = [
             {**{label: anac_dimension_label(dimension, key)
                 for label, dimension, key in zip(dimensions, query.group_by, keys)}, unit_label: value}
             for keys, value in rows
         ]
+        column_config = {unit_label: st.column_config.NumberColumn(format="%.2f" if money else "%d")}
+        if amount_label and amount_result:
+            amounts = dict(amount_result.rows)
+            for (keys, _), record in zip(rows, records):
+                amount = amounts.get(keys)
+                record[amount_label] = float(amount) if spec.kind == "overlay" and amount is not None else amount
+            column_config[amount_label] = st.column_config.NumberColumn(format="%.2f")
+        chart = None
         if spec.kind == "table":
             st.dataframe(
                 records, hide_index=True, width="stretch", key=f"anac_table_{chart_id}",
-                column_config={unit_label: st.column_config.NumberColumn(format="%.2f" if money else "%d")},
+                column_config=column_config,
+            )
+        elif spec.kind == "overlay" and amount_label:
+            chart = anac_overlay_chart(
+                records, dimensions, time_axis=time_overlay, count_label=unit_label, amount_label=amount_label,
             )
         else:
             labels_in_order = [
@@ -416,44 +661,201 @@ def show_anac_aggregate(chart_id: str, spec: AnacChartSpec, data: AnacData, scop
             tips = [alt.Tooltip(field=label, type="nominal") for label in dimensions]
             tips.append(alt.Tooltip(**values, format=",.2f" if money else ",d"))
             base = alt.Chart(alt.Data(values=records), description=title).encode(tooltip=tips)
-            if spec.kind == "line":
+            time_bars = spec.kind == "bar" and len(fields) == 1 and query.group_by[0] in ANAC_TIME
+            if spec.kind == "line" or time_bars:
                 time = next(index for index, dimension in enumerate(query.group_by) if dimension in ANAC_TIME)
-                chart = base.mark_line(point=True, invalid="break-paths-show-domains").encode(
-                    x=alt.X(**fields[time]), y=alt.Y(**values),
+                label_values = len(fields) == 1 and not money and len(rows) <= 8
+                y_axis = alt.Axis(format="d", tickMinStep=1) if not money else alt.Axis()
+                y = alt.Y(**values, title=None if len(fields) == 1 and not money else unit_label, axis=y_axis)
+                if label_values:
+                    maximum = max(value for _, value in rows if value is not None)
+                    y = y.scale(domainMax=max(1, float(maximum) * 1.15))
+                time_base = base.encode(
+                    x=alt.X(**fields[time], title=None, axis=alt.Axis(
+                        labelAngle=0 if len(labels_in_order[time]) <= 8 else -35, labelOverlap="greedy",
+                    )),
+                    y=y,
+                )
+                chart = (
+                    time_base.mark_bar(cornerRadiusTopLeft=3, cornerRadiusTopRight=3)
+                    if time_bars else time_base.mark_line(point=True, invalid="break-paths-show-domains")
                 )
                 if len(fields) == 2:
                     chart = chart.encode(color=alt.Color(**fields[1 - time]))
+                if label_values:
+                    chart += time_base.mark_text(dy=-10, fontSize=13).encode(text=alt.Text(**values, format=",d"))
+                chart = chart.properties(height=270)
             elif spec.kind == "heatmap":
-                chart = base.mark_rect().encode(x=alt.X(**fields[0]), y=alt.Y(**fields[1]), color=alt.Color(**values))
+                chart = base.mark_rect().encode(
+                    x=alt.X(**fields[0], axis=alt.Axis(labelLimit=100)),
+                    y=alt.Y(**fields[1], axis=alt.Axis(labelLimit=150)),
+                    color=alt.Color(**values),
+                )
             else:
                 bars = fields[0].copy()
                 if query.group_by[0] not in ANAC_TIME:
                     bars["sort"] = "-x"
-                chart = base.mark_bar().encode(x=alt.X(**values), y=alt.Y(**bars))
+                chart = base.mark_bar().encode(
+                    x=alt.X(**values),
+                    y=alt.Y(**bars, title=None, axis=alt.Axis(labelLimit=150, labelOverlap=False)),
+                )
                 if len(fields) == 2:
                     chart = chart.encode(yOffset=alt.YOffset(**fields[1]), color=alt.Color(**fields[1]))
-                chart = chart.properties(height=max(100, 25 * cardinalities[0]))
-            st.altair_chart(chart, width="stretch", key=f"anac_chart_{chart_id}")
+                chart = chart.properties(height=max(240 if money else 220, 32 * cardinalities[0] + 52))
+        if chart is not None:
+            with st.container(key=f"anac_plot_{chart_id}"):
+                st.altair_chart(chart, width="stretch", key=f"anac_chart_{chart_id}")
     if result.truncated:
         st.caption(f"Classifica limitata a {len(result.rows)} risultati.")
-    if query.metric == "award_amount" and result.missing:
-        st.caption(f"Importo di aggiudicazione assente per {italian_number(result.missing)} lotti su "
-                   f"{italian_number(result.lot_count)}.")
+    award_result = amount_result if spec.overlay_amount == "award_amount" else result if query.metric == "award_amount" else None
+    if award_result and award_result.missing:
+        st.caption(f"Importo di aggiudicazione assente per {italian_number(award_result.missing)} lotti su "
+                   f"{italian_number(award_result.lot_count)}.")
     if query.metric == "procedure_count" and result.missing:
         st.caption(f"Numero di gara assente per {italian_number(result.missing)} lotti su "
                    f"{italian_number(result.lot_count)}.")
     if query.metric == "awardee_count" or "awardee" in query.group_by:
         st.caption(f"Aggiudicatari collegati a {italian_number(result.linked)} lotti su {italian_number(result.lot_count)}. "
                    "Un lotto può avere più aggiudicatari.")
-    if result.historical and (query.metric in {"award_amount", "awardee_count"} or "awardee" in query.group_by):
+    if result.historical and (award_result or query.metric == "awardee_count" or "awardee" in query.group_by):
         st.caption("L’archivio 2023 non include importi di aggiudicazione e dettagli degli aggiudicatari.")
+    return result
+
+
+def show_analysis_slot(layout: AnacLayout, data: AnacData, scope: AnacScope) -> list[NetworkSelection]:
+    analysis = layout.analysis
+    spec = layout.charts.get(ANALYSIS_SLOT)
+    if not analysis and not spec:
+        return []
+
+    st.subheader("Analisi e frequenza acquisti")
+    defaults: AnacScope = {}
+    visible_labels = {}
+    if spec:
+        if not (result := show_anac_aggregate(ANALYSIS_SLOT, spec, data, scope)):
+            return []
+        chart_scope = query_scope(data, scope, spec.query.filters)
+        if result.cost_center:
+            chart_scope["cost_center"] = (result.cost_center,)
+        lots = data.select(data.year_scope(chart_scope), chart_scope)
+        defaults = chart_scope
+        visible_labels = {
+            dimension: {keys[index] for keys, value in result.rows if value is not None}
+            for index, dimension in enumerate(spec.query.group_by) if dimension in {"cost_center", "awardee"}
+        }
+    elif analysis in {"coordination", "procedures"}:
+        st.caption("ANAC · Lotti pubblicati nel 2024–2025")
+        source = [lot for lot in data.modern if lot.publication_year in (2024, 2025)]
+        if not source:
+            st.info("L’export ANAC non contiene lotti pubblicati nel 2024–2025.")
+            return []
+        render = show_anac_coordination if analysis == "coordination" else show_anac_procedure_insight
+        lots = render(source) or ()
+        if analysis == "procedures":
+            defaults["cost_center"] = tuple({lot.cost_center for lot in lots})
+    elif analysis == "supplier_teams":
+        ranking = layout.supplier_team_query
+        if ranking:
+            try:
+                team_scope = query_scope(data, scope, ranking.filters)
+            except QueryError as error:
+                st.info(str(error))
+                return []
+            if ranking.filters:
+                filters = [
+                    f"{ANAC_DIMENSIONS[item.dimension]} · " + ", ".join(
+                        data.names[value] if item.dimension == "awardee" else anac_dimension_label(item.dimension, value)
+                        for value in team_scope[item.dimension]
+                    )
+                    for item in ranking.filters if team_scope[item.dimension]
+                ]
+                if filters:
+                    st.caption("Filtri della richiesta · " + " · ".join(filters))
+        else:
+            team_scope = {}
+        if not any(team_scope.get(dimension) for dimension in ANAC_TIME):
+            st.caption("ANAC · Lotti pubblicati nel 2024–2025")
+        elif team_scope.get("quarter"):
+            st.caption("Trimestri di pubblicazione · " + ", ".join(map(display_period, team_scope["quarter"])))
+        else:
+            st.caption("Anni di pubblicazione · " + ", ".join(team_scope["year"]))
+        team_lots = supplier_team_lots(data, team_scope)
+        teams = rank_supplier_teams(
+            data, team_lots, ranking.sort_by if ranking else "procedure_count", team_scope.get("awardee", ()),
+        )
+        lots = show_supplier_teams(
+            team_lots, data.names, teams[:ranking.top_n] if ranking else teams,
+            widget_key="anac_analysis_pair", show_ranking=bool(ranking),
+        )
+    elif analysis == "supplier_comparison":
+        lots = show_supply_comparisons(embedded=True) or ()
+        defaults["awardee"] = tuple({provider for lot in lots for provider in data.links.get(lot.cig, ())})
+    elif analysis == "smartcig":
+        show_smartcig_frequency()
+        st.caption("I record SmartCIG non sono collegati alle bolle della rete ANAC.")
+        return []
+    elif analysis == "pilot":
+        purchases = show_purchase_pilot(embedded=True) or ()
+        cigs = {lot.cig for lot in purchases}
+        lots = [lot for lot in [*data.historical, *data.modern] if lot.cig in cigs]
+        if purchases:
+            st.caption("I collegamenti con la rete ANAC si basano sui CIG presenti in entrambi gli export.")
+        defaults["awardee"] = tuple(lot.provider for lot in purchases if lot.provider in data.names)
+    else:
+        source = [*data.historical, *data.modern]
+        years = scope.get("year", ())
+        if years:
+            source = [lot for lot in source if str(lot.publication_year) in years]
+        lots = data.select(source, scope)
+        if not lots:
+            st.info("Nessun lotto corrisponde ai filtri dello storico ANAC.")
+            return []
+        labels = {
+            period: display_period(period_key(period)) for period in quarter_range(source, tuple(map(int, years)))
+            if not scope.get("quarter") or period_key(period) in scope["quarter"]
+        }
+        st.caption("CIG ordinari · Procedure e lotti per trimestre di pubblicazione")
+        if analysis == "frequency_heatmap":
+            if selected_lots := show_cig_center_heatmap(lots, labels, embedded=True):
+                lots = selected_lots
+                defaults["cost_center"] = tuple({lot.cost_center for lot in lots})
+        else:
+            by_quarter = defaultdict(list)
+            for lot in lots:
+                by_quarter[publication_quarter(lot)].append(lot)
+            show_cig_quarter_chart(by_quarter, labels)
+
+    centers = sorted({lot.cost_center for lot in lots if lot.cost_center.strip()}, key=str.casefold)
+    providers = sorted(
+        {provider for lot in lots for provider in data.links.get(lot.cig, ())},
+        key=lambda provider: (data.names[provider].casefold(), provider),
+    )
+    if "cost_center" in visible_labels:
+        centers = [center for center in centers if center in visible_labels["cost_center"]]
+    if "awardee" in visible_labels:
+        providers = [provider for provider in providers if data.names[provider] in visible_labels["awardee"]]
+    if spec and defaults.get("awardee"):
+        providers = [provider for provider in providers if provider in defaults["awardee"]]
+    if not centers and not providers:
+        return []
+    st.caption("Seleziona i centri di costo o gli aggiudicatari da evidenziare nella rete.")
+    focus = []
+    for kind, options, label, format_func in (
+        ("cost_center", centers, "Centri di costo da evidenziare", cost_center_label),
+        ("awardee", providers, "Aggiudicatari da evidenziare", data.names.__getitem__),
+    ):
+        if options:
+            initial = tuple(key for key in options if key in defaults.get(kind, ()))
+            selected = st.multiselect(
+                label, options, default=initial, format_func=format_func,
+                key=f"analysis_focus_{analysis or 'aggregate'}_{kind}_{hash(initial)}",
+            )
+            focus.extend(NetworkSelection(kind, key) for key in selected)
+    return focus
 
 
 def show_procurement() -> None:
-    st.subheader("Appalti pubblicati · ANAC")
-    st.caption(
-        "Gli importi si riferiscono ai valori dei lotti e alle aggiudicazioni riportate da ANAC."
-    )
+    st.html(ROOT / "anac_dashboard.css")
     try:
         modern = cached_procurement(file_version(ANAC_FILE))
         historical = cached_procurement(file_version(HISTORICAL_CIG_FILE)) if HISTORICAL_CIG_FILE.exists() else []
@@ -465,11 +867,18 @@ def show_procurement() -> None:
         st.info("L’export ANAC non contiene lotti.")
         return
 
+    pairs = {}
     try:
-        links, names = cached_awardees(file_version(AWARDEES_FILE))
+        awardee_version = file_version(AWARDEES_FILE)
+        links, names = cached_awardees(awardee_version)
     except (OSError, ValueError, csv.Error) as error:
         st.warning(f"Impossibile caricare gli aggiudicatari ANAC. {error}")
         links, names = {}, {}
+    else:
+        try:
+            pairs = cached_winning_pairs(awardee_version, {lot.cig for lot in modern if lot.outcome == "AGGIUDICATA"})
+        except (OSError, ValueError, csv.Error) as error:
+            st.warning(f"Impossibile caricare le coppie di aggiudicatari ANAC. {error}")
 
     linked_providers = {provider_id for lot in all_lots for provider_id in links.get(lot.cig, ())}
     cpv_labels = {lot.cpv_code: lot.cpv for lot in all_lots if lot.cpv_code}
@@ -488,10 +897,12 @@ def show_procurement() -> None:
             index=None, format_func=cost_center_label, placeholder="Tutti i centri", key="anac_center",
         )
         contract_types = st.multiselect(
-            "Tipo di contratto", sorted({lot.contract_type for lot in all_lots}), key="anac_type",
+            "Tipo di contratto", sorted({lot.contract_type for lot in all_lots}),
+            placeholder="Tutti i tipi", key="anac_type",
         )
         categories = st.multiselect(
-            "Categoria CPV", sorted({lot.category for lot in all_lots}), key="anac_category",
+            "Categoria CPV", sorted({lot.category for lot in all_lots}),
+            placeholder="Tutte le categorie", key="anac_category",
         )
         cpv = st.selectbox(
             "Codice CPV prevalente", sorted(cpv_labels, key=lambda code: (cpv_labels[code].casefold(), code)),
@@ -524,7 +935,7 @@ def show_procurement() -> None:
         scope["outcome"] = ("AGGIUDICATA",)
     if awardee is not None:
         scope["awardee"] = (awardee,)
-    data = AnacData(modern, historical, links, names)
+    data = AnacData(modern, historical, links, names, pairs)
     year_scope = data.year_scope(scope)
     periods = [
         period for period in quarter_range(year_scope, years)
@@ -541,13 +952,23 @@ def show_procurement() -> None:
             visible_lots, visible_awardee = network_lots(lots, links, awardee, layout.network_view)
             if selected_network_lots(visible_lots, links, visible_awardee, layout.network_view, candidate):
                 selection = candidate
-    layout = show_anac_assistant(data, scope, layout, selection, periods)
+    network_position = st.container()
+    analysis_position = st.container(key="anac_analysis_slot")
+    progress = analysis_position.empty()
+    with st.container(key="anac_assistant_launcher", width="content"):
+        with st.popover("Assistente ANAC", icon=":material/chat:", type="primary"):
+            layout = show_anac_assistant(data, scope, layout, selection, periods, progress)
     if not lots:
-        st.info("Nessun lotto corrisponde ai filtri ANAC.")
+        network_position.info("Nessun lotto corrisponde ai filtri ANAC.")
+        with analysis_position:
+            show_analysis_slot(layout, data, scope)
+        progress.empty()
         for chart_id, spec in layout.charts.items():
-            show_anac_aggregate(chart_id, spec, data, scope)
+            if chart_id != ANALYSIS_SLOT:
+                show_anac_aggregate(chart_id, spec, data, scope)
         return
 
+    st.subheader("Appalti in cifre")
     award_amounts = [lot.award_amount for lot in lots if lot.award_amount is not None]
     count, value, awards = st.columns(3)
     count.metric("Lotti pubblicati", italian_number(len(lots)))
@@ -561,19 +982,30 @@ def show_procurement() -> None:
         st.caption("Per i lotti del 2023 l’export non include i dettagli degli aggiudicatari.")
     counts = awardee_counts(lots, links, awardee)
     last_publication = max(lot.published_on for lot in year_scope)
-    if NETWORK in layout.charts:
-        show_anac_aggregate(NETWORK, layout.charts[NETWORK], data, scope)
-    else:
-        show_procurement_chart(
-            lots, counts, names, layout.network_measure or measure, links, awardee, periods,
-            last_publication, layout.network_view, selection, layout.network_detail,
-        )
+    with analysis_position:
+        analysis_focus = show_analysis_slot(layout, data, scope)
+    network_view = layout.network_view
+    if any(target.kind == "cost_center" for target in analysis_focus) and not network_view.show_cost_centers:
+        network_view = replace(network_view, show_cost_centers=True)
+    with network_position:
+        if NETWORK in layout.charts:
+            show_anac_aggregate(NETWORK, layout.charts[NETWORK], data, scope)
+        else:
+            show_procurement_chart(
+                lots, counts, names, layout.network_measure or measure, links, awardee, periods,
+                last_publication, network_view, selection, layout.network_detail, analysis_focus,
+            )
+    progress.empty()
     for chart_id, spec in layout.charts.items():
-        if chart_id != NETWORK:
+        if chart_id not in {NETWORK, ANALYSIS_SLOT}:
             show_anac_aggregate(chart_id, spec, data, scope)
-    show_awardee_categories(lots, counts, links, names)
-    st.subheader("Dettaglio dei lotti")
-    st.dataframe(
+    with st.container(border=True):
+        show_expense_treemap(lots, measure)
+    with st.container(key="anac_awardee_section"):
+        show_awardee_categories(lots, counts, links, names)
+    details = st.container(key="anac_lot_section")
+    details.subheader("Dettaglio dei lotti")
+    details.dataframe(
         [
             {
                 "CIG": lot.cig,
@@ -603,7 +1035,7 @@ def show_procurement() -> None:
     )
 
 
-def show_anac_coordination(lots: Sequence[ProcurementLot]) -> None:
+def show_anac_coordination(lots: Sequence[ProcurementLot]) -> Sequence[ProcurementLot] | None:
     st.markdown("#### Dove coordinare gli acquisti")
     st.caption("Affidamenti diretti aggiudicati, per categoria CPV e trimestre di pubblicazione.")
     by_category: dict[str, dict[tuple[int, int], list[ProcurementLot]]] = defaultdict(lambda: defaultdict(list))
@@ -700,9 +1132,10 @@ def show_anac_coordination(lots: Sequence[ProcurementLot]) -> None:
         "**Decisione da valutare.** Confrontare i capitolati e le scadenze dei centri "
         "prima di valutare un acquisto congiunto. Un codice CPV può comprendere esigenze diverse."
     )
+    return quarter_lots
 
 
-def show_anac_procedure_insight(lots: Sequence[ProcurementLot]) -> None:
+def show_anac_procedure_insight(lots: Sequence[ProcurementLot]) -> Sequence[ProcurementLot] | None:
     st.markdown("#### Quante procedure gestire")
     centers = sorted({lot.cost_center for lot in lots if lot.cost_center.strip()}, key=str.casefold)
     if not centers:
@@ -779,7 +1212,7 @@ def show_anac_procedure_insight(lots: Sequence[ProcurementLot]) -> None:
     )
     bars = base.mark_bar(size=44)
     values = base.mark_text(dy=-8).encode(text="etichetta:N")
-    st.altair_chart((bars + values).properties(height=220), width="stretch")
+    st.altair_chart((bars + values).properties(height=360), width="stretch")
     st.caption(
         "Il confronto può includere acquisti e tipi di procedura diversi. "
         "Per stimare il risparmio servono acquisti comparabili e prezzi unitari."
@@ -812,6 +1245,42 @@ def show_anac_procedure_insight(lots: Sequence[ProcurementLot]) -> None:
             column_config={"Valore del lotto (€)": st.column_config.NumberColumn(format="%.2f")},
             hide_index=True, width="stretch",
         )
+    return [*largest_lots, *comparison_lots]
+
+
+def show_supplier_teams(
+    lots: dict[str, ProcurementLot], names: dict[str, str], teams: Sequence[SupplierTeam],
+    *, widget_key: str, show_ranking: bool = False,
+) -> Sequence[ProcurementLot]:
+    st.caption("Per ogni coppia capofila–membro, confronta i lotti vinti insieme e le procedure distinte.")
+    if not teams:
+        st.info("Nessuna coppia osservata su più lotti.")
+        return []
+    if show_ranking:
+        st.dataframe(
+            [{"Capofila": names[team.pair[0]], "Membro": names[team.pair[1]],
+              "Lotti vinti insieme": team.lot_count, "Procedure distinte": team.procedure_count}
+             for team in teams],
+            hide_index=True, width="stretch",
+        )
+    by_pair = {team.pair: team for team in teams}
+    if st.session_state.get(widget_key) not in by_pair:
+        st.session_state.pop(widget_key, None)
+    pair = st.selectbox(
+        "Capofila / membro", tuple(by_pair), key=widget_key,
+        format_func=lambda pair: f"{names[pair[0]]} / {names[pair[1]]}",
+    )
+    team = by_pair[pair]
+    st.markdown(
+        f"Questa coppia ha vinto insieme **{italian_number(team.lot_count)} lotti** "
+        f"in **{italian_number(team.procedure_count)} procedure**."
+    )
+    team_lots = [lots[cig] for cig in team.cigs]
+    st.dataframe(
+        [{"CIG": lot.cig, "Numero di gara": lot.procedure_id, "Oggetto del lotto": lot.title} for lot in team_lots],
+        hide_index=True, width="stretch",
+    )
+    return team_lots
 
 
 def show_anac_insights() -> None:
@@ -820,7 +1289,7 @@ def show_anac_insights() -> None:
     try:
         lots = {
             lot.cig: lot for lot in cached_procurement(file_version(ANAC_FILE))
-            if lot.publication_year in (2024, 2025)
+            if str(lot.publication_year) in ANALYSIS_YEARS
         }
     except (OSError, ValueError, csv.Error) as error:
         st.error(f"Impossibile caricare i dati ANAC. {error}")
@@ -836,40 +1305,17 @@ def show_anac_insights() -> None:
         show_anac_procedure_insight(list(lots.values()))
 
     with st.expander("Approfondimento: fornitori che vincono insieme"):
-        st.caption("Per ogni coppia capofila–membro, confronta i lotti vinti insieme e le procedure distinte.")
         try:
             awardee_version = file_version(AWARDEES_FILE)
-            _, names = cached_awardees(awardee_version)
+            links, names = cached_awardees(awardee_version)
             pairs = cached_winning_pairs(
                 awardee_version, {cig for cig, lot in lots.items() if lot.outcome == "AGGIUDICATA"},
             )
         except (OSError, ValueError, csv.Error) as error:
             st.warning(f"Impossibile caricare gli aggiudicatari ANAC. {error}")
-            pairs = {}
-        repeated = [pair for pair, cigs in pairs.items() if len(cigs) > 1]
-        if repeated:
-            procedure_counts = {
-                pair: len({lots[cig].procedure_id for cig in pairs[pair] if lots[cig].procedure_id})
-                for pair in repeated
-            }
-            ordered_pairs = sorted(
-                repeated, key=lambda pair: (-procedure_counts[pair], -len(pairs[pair]), names[pair[0]], names[pair[1]]),
-            )
-            pair = st.selectbox(
-                "Capofila / membro", ordered_pairs, key="insights_pair",
-                format_func=lambda pair: f"{names[pair[0]]} / {names[pair[1]]}",
-            )
-            st.markdown(
-                f"Questa coppia ha vinto insieme **{italian_number(len(pairs[pair]))} lotti** "
-                f"in **{italian_number(procedure_counts[pair])} procedure**."
-            )
-            st.dataframe(
-                [{"CIG": cig, "Numero di gara": lots[cig].procedure_id, "Oggetto del lotto": lots[cig].title}
-                 for cig in pairs[pair]],
-                hide_index=True, width="stretch",
-            )
         else:
-            st.info("Nessuna coppia osservata su più lotti.")
+            data = AnacData(list(lots.values()), [], links, names, pairs)
+            show_supplier_teams(lots, names, rank_supplier_teams(data, lots), widget_key="insights_pair")
 
     with st.expander("Fonti e conteggi"):
         st.markdown(
@@ -1077,8 +1523,9 @@ def open_anac_heatmap_cell(categories: Sequence[str], cpv: str | None, awarded_o
 
 def show_cig_center_heatmap(
     lots: Sequence[ProcurementLot], labels: dict[tuple[int, int], str],
-    categories: Sequence[str], cpv: str | None, awarded_only: bool,
-) -> None:
+    categories: Sequence[str] = (), cpv: str | None = None, awarded_only: bool = False,
+    *, embedded: bool = False,
+) -> Sequence[ProcurementLot]:
     by_cell: dict[tuple[str, tuple[int, int]], list[ProcurementLot]] = defaultdict(list)
     for lot in lots:
         by_cell[lot.cost_center, publication_quarter(lot)].append(lot)
@@ -1124,13 +1571,60 @@ def show_cig_center_heatmap(
         .properties(height=height)
     )
     st.markdown("#### Procedure per centro di costo e trimestre")
-    st.caption("Clicca una cella per aprire i lotti e gli aggiudicatari in Appalti ANAC.")
+    st.caption(
+        "Clicca una cella per evidenziare il centro di costo nella rete." if embedded
+        else "Clicca una cella per aprire i lotti e gli aggiudicatari in Appalti ANAC."
+    )
+
+    def open_cell() -> None:
+        open_anac_heatmap_cell(categories, cpv, awarded_only)
+
     with st.container(height=430 if len(centers) > 13 else "content", border=False):
-        st.altair_chart(
-            chart, width="stretch", height=height, key="frequency_heatmap",
-            on_select=lambda: open_anac_heatmap_cell(categories, cpv, awarded_only),
-            selection_mode="heatmap_cell",
+        state = st.altair_chart(
+            chart, width="stretch", height=height, key="analysis_heatmap" if embedded else "frequency_heatmap",
+            on_select="rerun" if embedded else open_cell, selection_mode="heatmap_cell",
         )
+    if embedded and (selected := state.selection.heatmap_cell):
+        cell = selected[0]
+        center = cell["centro"]
+        period = next((period for period in labels if period_key(period) == cell["periodo"]), None)
+        # A zero-count cell still identifies a centre.
+        return by_cell.get((center, period)) or [lot for lot in lots if lot.cost_center == center]
+    return ()
+
+
+def show_cig_quarter_chart(
+    by_quarter: dict[tuple[int, int], list[ProcurementLot]], labels: dict[tuple[int, int], str],
+) -> None:
+    periods = list(labels)
+    records = []
+    for period in periods:
+        quarter_lots = by_quarter.get(period, ())
+        counts = {
+            "Procedure": len({lot.procedure_id for lot in quarter_lots if lot.procedure_id}),
+            "Lotti": len(quarter_lots),
+        }
+        records.extend(
+            {"trimestre": labels[period], "misura": measure, "conteggio": value}
+            for measure, value in counts.items()
+        )
+    st.markdown("#### Procedure e lotti per trimestre")
+    st.altair_chart(
+        alt.Chart(alt.Data(values=records), description="Procedure distinte e lotti per trimestre di pubblicazione")
+        .mark_bar().encode(
+            x=alt.X("trimestre:O", sort=list(labels.values()), title=None),
+            xOffset=alt.XOffset("misura:N", sort=["Procedure", "Lotti"]),
+            y=alt.Y("conteggio:Q", title="Conteggio", axis=alt.Axis(tickMinStep=1)),
+            color=alt.Color(
+                "misura:N", title=None, sort=["Procedure", "Lotti"], legend=alt.Legend(orient="top"),
+            ),
+            tooltip=[
+                alt.Tooltip("trimestre:O", title="Trimestre"),
+                alt.Tooltip("misura:N", title="Misura"),
+                alt.Tooltip("conteggio:Q", title="Conteggio"),
+            ],
+        ).properties(height=290), width="stretch",
+    )
 
 
 def show_cig_frequency() -> None:
@@ -1209,34 +1703,7 @@ def show_cig_frequency() -> None:
     if missing_procedure:
         st.caption(f"Lotti senza numero di gara: {italian_number(missing_procedure)}.")
 
-    records = []
-    for period in periods:
-        quarter_lots = by_quarter.get(period, ())
-        counts = {
-            "Procedure": len({lot.procedure_id for lot in quarter_lots if lot.procedure_id}),
-            "Lotti": len(quarter_lots),
-        }
-        records.extend(
-            {"trimestre": labels[period], "misura": measure, "conteggio": value}
-            for measure, value in counts.items()
-        )
-    st.markdown("#### Procedure e lotti per trimestre")
-    st.altair_chart(
-        alt.Chart(alt.Data(values=records), description="Procedure distinte e lotti per trimestre di pubblicazione")
-        .mark_bar().encode(
-            x=alt.X("trimestre:O", sort=list(labels.values()), title=None),
-            xOffset=alt.XOffset("misura:N", sort=["Procedure", "Lotti"]),
-            y=alt.Y("conteggio:Q", title="Conteggio", axis=alt.Axis(tickMinStep=1)),
-            color=alt.Color(
-                "misura:N", title=None, sort=["Procedure", "Lotti"], legend=alt.Legend(orient="top"),
-            ),
-            tooltip=[
-                alt.Tooltip("trimestre:O", title="Trimestre"),
-                alt.Tooltip("misura:N", title="Misura"),
-                alt.Tooltip("conteggio:Q", title="Conteggio"),
-            ],
-        ).properties(height=290), width="stretch",
-    )
+    show_cig_quarter_chart(by_quarter, labels)
     if partial and cutoff in labels:
         st.caption(f"Il trimestre con asterisco è parziale. Ultima pubblicazione nell’export: {final_date:%d/%m/%Y}.")
     if any(year == 2023 for year, _ in periods):
@@ -1376,7 +1843,7 @@ def show_supplier_overlap_chart(records: list[dict], widget_key: str) -> tuple[s
     return None
 
 
-def show_supply_comparisons() -> None:
+def show_supply_comparisons(*, embedded: bool = False) -> Sequence[ProcurementLot] | None:
     st.caption(
         "Lotti di forniture e servizi aggiudicati nell’export ANAC 2024–2026. "
         "Il confronto usa CIG distinti, lo stesso CPV prevalente e aggiudicatari senza identità in comune. "
@@ -1398,8 +1865,9 @@ def show_supply_comparisons() -> None:
     def quarter_label(period: tuple[int, int]) -> str:
         return f"T{period[1]} {period[0]}"
 
-    with st.sidebar:
-        st.header("Filtri confronto fornitori")
+    with st.expander("Filtri confronto fornitori") if embedded else st.sidebar:
+        if not embedded:
+            st.header("Filtri confronto fornitori")
         contract_type = st.radio(
             "Tipo di contratto", ("FORNITURE", "SERVIZI"), format_func=str.capitalize, key="supply_match_type",
         )
@@ -1548,6 +2016,8 @@ def show_supply_comparisons() -> None:
         hide_index=True, width="stretch",
     )
 
+    return list(selected_lots.values())
+
 
 def show_purchase_frequency() -> None:
     st.subheader("Frequenza acquisti")
@@ -1565,7 +2035,7 @@ def show_purchase_frequency() -> None:
         show_purchase_pilot()
 
 
-def show_purchase_pilot() -> None:
+def show_purchase_pilot(*, embedded: bool = False) -> Sequence[PilotLot] | None:
     st.caption(
         "Campione pilota. Ogni acquisto conta una volta per CIG, inclusi i contratti applicativi. "
         "Gli accordi quadro sono riferimenti consultabili nel dettaglio."
@@ -1577,8 +2047,9 @@ def show_purchase_pilot() -> None:
         st.error(f"Impossibile caricare il pilota acquisti. {error}")
         return
     purchases = [lot for lot in lots if lot.is_purchase]
-    with st.sidebar:
-        st.header("Filtri frequenza acquisti")
+    with st.expander("Filtri del pilota") if embedded else st.sidebar:
+        if not embedded:
+            st.header("Filtri frequenza acquisti")
         years = st.multiselect("Anno", sorted({lot.series_date.year for lot in purchases}), key="pilot_year")
         families = st.multiselect("Famiglia di acquisto", sorted({lot.family for lot in purchases}), key="pilot_family")
         suppliers = {lot.provider for lot in purchases if lot.provider is not None}
@@ -1599,6 +2070,9 @@ def show_purchase_pilot() -> None:
             procurement_component()(data=graph, key="pilot_network")
     else:
         st.info("Nessun acquisto del pilota corrisponde ai filtri.")
+
+    if embedded:
+        return visible
 
     parent_cigs = {lot.row["cig_accordo_quadro"] for lot in visible}
     references = [
@@ -1666,7 +2140,7 @@ def main() -> None:
                 st.session_state[key] = st.session_state[key]
 
     if procurement.open:
-        with procurement:
+        with procurement, st.container(key="anac_dashboard"):
             show_procurement()
         return
     if insights.open:
