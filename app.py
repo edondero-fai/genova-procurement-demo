@@ -1888,7 +1888,12 @@ def show_insight_assistant(
                 feedback.text(reply)
             if isinstance(outcome, InsightReply) and outcome.updated_display:
                 st.session_state["insight_result"] = outcome.updated_display
-                change = "Rappresentazioni aggiunte accanto ai grafici di origine."
+                visible_plot_ids = {view.plot_id for view in outcome.updated_display.views()}
+                for key in ("insight_plot_candidate", "insight_plot_selection"):
+                    selection = st.session_state.get(key)
+                    if selection and selection.plot_id not in visible_plot_ids:
+                        st.session_state.pop(key, None)
+                change = "Dettagli dei grafici aggiornati."
                 transcript.append(change)
                 conversation.caption(change)
             elif isinstance(outcome, InsightResult):

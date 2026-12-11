@@ -170,6 +170,30 @@
     background: #105b58;
 }
 
+:is(.st-key-anac_prompt, .st-key-insight_prompt) [data-testid="stTextInput"] input {
+    min-height: 2.75rem;
+}
+
+/* Give the form hint and character counter their own space below the input. */
+:is(.st-key-anac_prompt, .st-key-insight_prompt) [data-testid="stTextInput"] {
+    padding-bottom: 1.5rem;
+}
+
+:is(.st-key-anac_prompt, .st-key-insight_prompt) [data-testid="stTextInput"] > div:has(> [data-testid="InputInstructions"]) {
+    top: auto;
+    bottom: 0;
+    height: 1.5rem;
+}
+
+:is(.st-key-anac_prompt, .st-key-insight_prompt) [data-testid="InputInstructions"] {
+    position: static;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    column-gap: 0.5rem;
+    padding-top: 0.25rem;
+}
+
 [class*="st-key-insight_attach_"] button[data-testid="stBaseButton-primary"] {
     background: #c9efbc;
     border-color: #c9efbc;

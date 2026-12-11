@@ -443,6 +443,13 @@ show_insight_result(InsightResult((), ("Anno di pubblicazione · 2025",), ((find
             message(filters=[], description_terms=[], clarification=None),
             tool("read_displayed_plot", {"plot_id": "plot-4", "filters": [], "offset": 0, "limit": 30}, "read-table"),
             message(display="keep", findings=[], message="Ecco i valori della tabella."),
+            message(filters=[], description_terms=[], clarification=None),
+            tool("add_related_plot", {**table, "source_plot_id": "plot-2", "title": "Tabella del valore"}, "value-table"),
+            message(display="keep", findings=[], message="Ho aggiunto la tabella del valore."),
+            message(filters=[], description_terms=[], clarification=None),
+            tool("add_related_plot", {**table, "source_plot_id": "plot-4", "chart": "bar",
+                                      "title": "Barre della frequenza"}, "frequency-bars"),
+            message(display="keep", findings=[], message="Ho sostituito la tabella della frequenza con le barre."),
         ])
         payloads = []
         with (TemporaryDirectory() as directory,
@@ -486,8 +493,34 @@ show_insight_result(InsightResult((), ("Anno di pubblicazione · 2025",), ((find
             self.assertEqual([(plot["plot_id"], plot["position"], plot["source_plot_id"]) for plot in context],
                              [("plot-1", 1, None), ("plot-4", 2, "plot-1"), ("plot-2", 3, None)])
             self.assertEqual(json.loads(payloads[11]["input"][-1]["output"])["rows"], table_rows.values.tolist())
+            app.button(key="insight_attach_plot-4").click().run()
+            submit("Aggiungi una tabella con il valore trimestrale.")
+            self.assertEqual(app.session_state["insight_plot_selection"], PlotSelection("plot-4", (1,)))
+            submit("Trasforma la tabella della frequenza in un grafico a barre.")
+            views = list(app.session_state["insight_result"].views())
+            self.assertEqual([(view.finding.title, view.source_plot_id) for view in views], [
+                ("Frequenza trimestrale", None), ("Barre della frequenza", "plot-1"),
+                ("Valore trimestrale", None), ("Tabella del valore", "plot-2"),
+            ])
+            self.assertNotIn("#### Tabella della frequenza", [heading.value for heading in app.markdown])
+            self.assertIn("#### Barre della frequenza", [heading.value for heading in app.markdown])
+            self.assertNotIn("insight_plot_candidate", app.session_state)
+            self.assertNotIn("insight_plot_selection", app.session_state)
             app.multiselect(key="insight_years").set_value([2025]).run()
             self.assertNotIn("insight_result", app.session_state)
+
+    def test_existing_detail_chains_show_only_the_latest_detail_per_main_plot(self):
+        source = Finding(evidence_id="risultato-1", title="Frequenza", interpretation="Controlla il periodo.",
+                         chart="line")
+        evidence = Evidence((), ("quarter",), "Lotti distinti", ((("2025-T1",), 1),))
+        first_detail = InsightView("plot-4", source, evidence, (), "plot-1")
+        other_detail = replace(first_detail, plot_id="plot-5", source_plot_id="plot-2")
+        nested_detail = replace(first_detail, plot_id="plot-6", source_plot_id="plot-4")
+        displayed = InsightResult((), (), ((source, evidence), (source, evidence)),
+                                  additional_plots=(first_detail, other_detail, nested_detail))
+        self.assertEqual([(view.plot_id, view.source_plot_id) for view in displayed.views()], [
+            ("plot-1", None), ("plot-6", "plot-1"), ("plot-2", None), ("plot-5", "plot-2"),
+        ])
 
     def test_related_comparison_can_use_new_evidence(self):
         lots = (lot("A", "2025-01-03", "Alfa", "10"),)
@@ -635,14 +668,17 @@ show_insight_result(InsightResult((), ("Anno di pubblicazione · 2025",), ((find
         related = {"source_plot_id": "plot-1", "evidence_id": None, "chart": "pairs",
                    "title": "Coppie per data di pubblicazione", "interpretation": None}
         table = {**related, "chart": "table", "title": "Valori delle coppie aggiudicate"}
+        read = {"plot_id": "plot-4", "filters": [], "offset": 0, "limit": 30}
         outputs = iter([
             message(filters=[], description_terms=[], clarification=None),
             tool("find_coordination", {"kind": "similar", "filters": []}, "similar"),
             message(findings=[finding], message=None),
             message(filters=[], description_terms=[], clarification=None),
             tool("add_related_plot", related, "publication-dates"),
+            tool("read_displayed_plot", read, "read-publication-dates"),
             tool("add_related_plot", table, "table"),
-            message(display="keep", findings=[], message="Ho aggiunto il secondo grafico e la tabella."),
+            tool("read_displayed_plot", read, "read-replaced-plot"),
+            message(display="keep", findings=[], message="La tabella è ora il dettaglio del grafico."),
         ])
         payloads = []
         with (TemporaryDirectory() as directory,
@@ -682,9 +718,11 @@ show_insight_result(InsightResult((), ("Anno di pubblicazione · 2025",), ((find
             self.assertTrue(any(f"Date di aggiudicazione per {len(award_rows)} coppie su {len(evidence.pairs)}"
                                 in item.value for item in app.caption))
 
-            submit("Aggiungi il grafico per data di pubblicazione e una tabella con i valori del primo grafico.")
-            publication_rows = scatter(related["title"], "Giorni")
-            self.assertEqual(publication_rows["Giorni"].tolist(), [gap for _, gap, _, _ in evidence.pairs])
+            submit("Verifica il grafico per data di pubblicazione, poi mostra una tabella con i valori del primo grafico.")
+            publication_rows = json.loads(payloads[6]["input"][-1]["output"])["rows"]
+            self.assertEqual([row[0] for row in publication_rows], [gap for _, gap, _, _ in evidence.pairs[:30]])
+            self.assertIn("non è visualizzato", json.loads(payloads[8]["input"][-1]["output"])["error"])
+            self.assertNotIn(f"#### {related['title']}", [heading.value for heading in app.markdown])
             pair_table = next(item.value for item in app.dataframe if list(item.value) == [award_days, "Similarità coseno"])
             self.assertEqual(pair_table.values.tolist(), award_rows[pair_table.columns].values.tolist())
 

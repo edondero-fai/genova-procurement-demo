@@ -33,8 +33,7 @@ SELECTED_PAIRS_ID = "coppie-selezionate"
 ROW_LIMIT = 30
 HISTORY_LIMIT = 6
 MAX_FINDINGS = 3
-MAX_ADDITIONAL_PLOTS = 6
-PLOT_ID_PATTERN = r"^plot-[1-9]$"
+PLOT_ID_PATTERN = r"^plot-[1-9][0-9]*$"
 SIMILARITY_THRESHOLD = 0.82
 MATCH_DAYS = 90
 PROMPTS_DIR = Path(__file__).with_name("prompts")
@@ -202,17 +201,19 @@ class InsightResult:
     additional_plots: tuple[InsightView, ...] = ()
 
     def views(self) -> Iterator[InsightView]:
-        children = defaultdict(list)
+        details = {}
+        roots = {}
         for view in self.additional_plots:
-            children[view.source_plot_id].append(view)
-
-        def branch(view: InsightView) -> Iterator[InsightView]:
-            yield view
-            for child in children[view.plot_id]:
-                yield from branch(child)
+            # Older sessions may have several details or details attached to other details.
+            root = roots.get(view.source_plot_id, view.source_plot_id)
+            roots[view.plot_id] = root
+            details[root] = view if view.source_plot_id == root else replace(view, source_plot_id=root)
 
         for position, (finding, evidence) in enumerate(self.findings, 1):
-            yield from branch(InsightView(f"plot-{position}", finding, evidence, self.scope_labels))
+            plot_id = f"plot-{position}"
+            yield InsightView(plot_id, finding, evidence, self.scope_labels)
+            if detail := details.get(plot_id):
+                yield detail
 
 
 @dataclass(frozen=True)
@@ -239,8 +240,9 @@ TOOL_DESCRIPTIONS = {
     "inspect_lots": "Inspect a few public records from earlier evidence or the advertised selected_pairs_evidence_id.",
     "read_displayed_plot": "Read exact aggregate values from a currently displayed plot. Filter by dimension key and "
                            "displayed labels. Start at offset 0 and use next_offset for more matching rows.",
-    "add_related_plot": "Add a representation below a displayed source plot. Use null evidence_id to reuse the "
-                        "source's values, or a current evidence ID for a new related analysis.",
+    "add_related_plot": "Show one detail beneath the main plot, replacing its existing detail. The source can "
+                        "be the main plot or its current detail. Use null evidence_id to reuse the source's "
+                        "values, or a current evidence ID for a new related analysis.",
 }
 TOOLS = [{"type": "function", "name": name, "strict": True, "description": TOOL_DESCRIPTIONS[name],
           "parameters": schema.model_json_schema()} for name, schema in TOOL_MODELS.items()]
@@ -656,14 +658,22 @@ def run_insights(
     data = AnacData(available, (), {}, {})
     plots: dict[str, DisplayedPlot] = {}
     views: dict[str, InsightView] = {}
-    added: list[InsightView] = []
+    details: dict[str, InsightView] = {}
+    detail_updated = False
+    next_plot_number = MAX_FINDINGS + 1
     plot_context = []
     if displayed and not exploratory:
+        next_plot_number = 1 + max(
+            (int(view.plot_id.removeprefix("plot-")) for view in displayed.additional_plots),
+            default=MAX_FINDINGS,
+        )
         for position, view in enumerate(displayed.views(), 1):
             result = view.evidence
             plot = view.plot()
             plots[plot.plot_id] = plot
             views[plot.plot_id] = view
+            if view.source_plot_id:
+                details[view.source_plot_id] = view
             plot_context.append({
                 "plot_id": plot.plot_id, "position": position, "source_plot_id": view.source_plot_id,
                 "title": view.finding.title, "kind": plot.kind,
@@ -766,7 +776,7 @@ def run_insights(
         if not calls:
             end = response.output_parsed
             if end and ((end.display == "keep" and (exploratory or end.findings or not (end.message or "").strip()))
-                        or (end.display == "replace" and added)):
+                        or (end.display == "replace" and detail_updated)):
                 correction = (
                     "Return display=replace for this exploratory analysis, using its verified evidence."
                     if exploratory else
@@ -781,11 +791,11 @@ def run_insights(
                 if exploratory or end.findings or not end.message or not end.message.strip():
                     raise QueryError("La risposta di approfondimento non è valida.")
                 updated = None
-                if added and displayed:
-                    updated = replace(displayed, additional_plots=(*displayed.additional_plots, *added))
+                if detail_updated and displayed:
+                    updated = replace(displayed, additional_plots=tuple(details.values()))
                 return InsightReply(end.message.strip(), updated)
-            if added:
-                raise QueryError("Per aggiungere una rappresentazione, mantieni i grafici già visualizzati.")
+            if detail_updated:
+                raise QueryError("Per aggiornare un dettaglio, mantieni i grafici di origine.")
             findings = []
             seen = set()
             rejected = []
@@ -825,14 +835,21 @@ def run_insights(
                 source_view = views.get(request.source_plot_id)
                 if displayed is None or source_view is None:
                     raise QueryError("Il grafico di origine non è visualizzato.")
-                count = len(displayed.additional_plots) + len(added)
-                if count >= MAX_ADDITIONAL_PLOTS:
-                    raise QueryError("Sono già presenti sei rappresentazioni aggiuntive per questa analisi.")
-                view = add_related_plot(source_view, request, evidence, scope_labels, MAX_FINDINGS + count + 1)
-                added.append(view)
+                root_id = source_view.source_plot_id or source_view.plot_id
+                view = add_related_plot(source_view, request, evidence, scope_labels, next_plot_number)
+                view = replace(view, source_plot_id=root_id)
+                plot = view.plot()
+                previous = details.get(root_id)
+                if previous:
+                    del views[previous.plot_id]
+                    del plots[previous.plot_id]
+                details[root_id] = view
                 views[view.plot_id] = view
-                plots[view.plot_id] = view.plot()
-                output = {"plot_id": view.plot_id, "source_plot_id": source_view.plot_id, "kind": request.chart}
+                plots[view.plot_id] = plot
+                detail_updated = True
+                next_plot_number += 1
+                output = {"plot_id": view.plot_id, "source_plot_id": root_id, "kind": request.chart,
+                          "replaced_plot_id": previous.plot_id if previous else None}
             elif isinstance(request, ReadPlot):
                 plot = plots.get(request.plot_id)
                 if plot is None:

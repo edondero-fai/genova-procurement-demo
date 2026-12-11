@@ -73,7 +73,7 @@ Per mostrare che puoi aggiungere un grafico indipendente, usa questo prompt e sc
 
 ## Analisi ANAC
 
-Qui l’assistente risponde sui dati e può aggiungere rappresentazioni ai risultati. Apri **Assistente ANAC**, incolla ogni prompt in **Chiedi dei lotti** e premi **Invia domanda**.
+Qui l’assistente risponde sui dati e può mostrare un solo dettaglio sotto ciascun grafico principale. Una nuova richiesta di dettaglio per lo stesso grafico sostituisce il dettaglio precedente. Apri **Assistente ANAC**, incolla ogni prompt in **Chiedi dei lotti** e premi **Invia domanda**.
 
 ### 1. Dal perimetro di spesa ai numeri dietro un grafico
 
@@ -86,11 +86,13 @@ Qui l’assistente risponde sui dati e può aggiungere rappresentazioni ai risul
 
    > Per i trimestri selezionati, quali tipi di procedura contano più lotti? Indica il conteggio dei lotti distinti per tipo di procedura.
 
-4. Nel riquadro dell’assistente premi **Rimuovi selezione**. Chiedi prima di leggere il grafico intero, poi di affiancargli una tabella. Scorri al risultato per mostrare **Grafico di origine** e i valori riutilizzati nella tabella.
+4. Nel riquadro dell’assistente premi **Rimuovi selezione**. Invia i tre prompt uno alla volta. Dopo il secondo, mostra la tabella e la dicitura **Grafico di origine**. Dopo il terzo, mostra il grafico a linee originale con le barre al posto della tabella.
 
    > Nel grafico trimestrale dei lotti, qual è il trimestre con più lotti? Indica il numero esatto.
 
    > Aggiungi una tabella sotto il grafico trimestrale, con gli stessi trimestri e conteggi.
+
+   > Sostituisci la tabella di dettaglio con un grafico a barre che mostri gli stessi trimestri e conteggi. Mantieni il grafico a linee originale.
 
 5. Cancella i filtri con **Ripristina vista**, lasciando di nuovo solo il 2024 e il 2025. In **Approfondimenti sugli acquisti**, scegli il CPV `79952000-2` in **Dove coordinare gli acquisti** e clicca una barra per aprire i lotti del trimestre. In **Quante procedure gestire**, seleziona **DIREZIONE POLITICHE SOCIALI COMUNE DI GENOVA** e apri entrambe le tabelle di verifica. Con l’export distribuito, il confronto mostra 11 lotti per gruppo, in una gara da un lato e in 11 gare dall’altro. Apri infine **Approfondimento: fornitori che vincono insieme** e **Fonti e conteggi**.
 
@@ -105,7 +107,7 @@ Qui l’assistente risponde sui dati e può aggiungere rappresentazioni ai risul
 
    > Per la coppia selezionata, consulta i due lotti e riportami CIG, oggetto, centro di costo e data di pubblicazione di ciascuno. Quale elemento concreto dei due oggetti suggerisce di confrontare i capitolati?
 
-4. Premi **Rimuovi selezione** e aggiungi la vista sulle date di aggiudicazione. Mostra il nuovo asse e il conteggio delle coppie con entrambe le date. Le corrispondenze tra descrizioni servono a scegliere quali capitolati verificare prima di valutare un acquisto congiunto.
+4. Premi **Rimuovi selezione** e aggiungi il dettaglio sulle date di aggiudicazione. Mostra il grafico principale con le date di pubblicazione e, subito sotto, il dettaglio con il nuovo asse e il conteggio delle coppie con entrambe le date. Le corrispondenze tra descrizioni servono a scegliere quali capitolati verificare prima di valutare un acquisto congiunto.
 
    > Sotto il grafico delle coppie simili, aggiungi una vista delle stesse coppie con i giorni tra le aggiudicazioni sull’asse X e la similarità coseno sull’asse Y. Usa le coppie che hanno entrambe le date di aggiudicazione.
 

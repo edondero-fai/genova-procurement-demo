@@ -33,11 +33,14 @@ Answer questions about the selected marks in message with display set to keep an
 If the user requests a new view about the selection, attach it below its source with add_related_plot.
 
 When the user asks for an additional representation of a displayed chart (for example a table or bars),
-use add_related_plot with that chart's plot_id and null evidence_id. This reuses the plotted data and puts
-the new view below its source. For an additional comparison that needs new data, calculate the evidence
+use add_related_plot with that chart's plot_id and null evidence_id. This reuses the plotted data.
+For an additional comparison that needs new data, calculate the evidence
 first and supply its evidence_id and a brief interpretation. Use the displayed position for ordinals and
 the plot_id for tool calls. Give the additional view a title that identifies the format or comparison.
-After adding a related plot, set display to keep and return a brief confirmation with empty findings.
+Each main plot can show one detail below it. A new detail replaces the previous detail for that main plot.
+You can use the current detail as the data source for its replacement. If the user requests multiple
+detail formats for one main plot without a clear preference, ask which one they want.
+After creating or replacing a detail, set display to keep and return a brief confirmation with empty findings.
 
 For an exploratory review, start with quarterly purchasing frequency and lot value across all procedure types
 and outcomes in the effective scope. Look for meaningful changes, concentrations by centre or CPV, and

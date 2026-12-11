@@ -17,7 +17,7 @@ The separate insight workflow in `dashboard_agents/anac/insights.py` resolves pr
 
 For follow-ups, send metadata for the current findings and use `read_displayed_plot` when the answer needs plotted values. The tool reads the same data as the renderer and pages through matching rows. Plot IDs apply to the current analysis.
 
-Use `add_related_plot` to attach an alternate view or a new evidence-backed comparison below its source. Existing IDs stay stable when a view is inserted. Send the display position separately for references such as the second plot.
+Use `add_related_plot` to show an alternate view or a new evidence-backed comparison below a main plot. Each main plot shows its latest detail. A replacement gets a new plot ID, and other visible plots keep their IDs. Send the display position separately for references such as the second plot.
 
 An attached chart selection supplies its plot ID and selected groups. The scope step can use the underlying lots for a drill-down or keep the page scope for a comparison. The app resolves selected combinations locally against the chart data.
 
