@@ -103,7 +103,7 @@ TOOL_DESCRIPTIONS = {
     "query_top_cost_center_trend": "Rank named cost centres by the chosen monetary total across the filtered period and return a query ID for the leading centre's quarterly trend. The chart names the centre locally.",
     "apply_chart": "Put an aggregate in analisi below the network, add a chart (null chart_id), or edit an existing chart or rete. Null query_id reuses its query.",
     "apply_overlay": "Overlay a count and a euro amount with separate axes. Use the same grouping and filters for both. Supply a query_anac ID or null to reuse the existing chart's query.",
-    "show_analysis": "Show an existing Analisi ANAC or Frequenza acquisti chart in the slot below the bubble network. Null kind clears the slot.",
+    "show_analysis": "Show a built-in procurement analysis or purchasing frequency view below the bubble network. Null kind clears the slot.",
     "query_supplier_teams": "Rank repeated lead/member pairs by distinct procedures or lots won together. Show a table in analisi and return only status and row count.",
     "set_network": "Restore rete. Null measure uses the sidebar measure, otherwise override the network measure.",
     "update_network": "Edit network bubbles and link visibility, or filter/highlight a cost centre, CPV category, or awardee. Null fields keep the current setting. Null focus kind and name reuse the current target.",

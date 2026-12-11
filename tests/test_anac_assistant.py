@@ -258,8 +258,7 @@ class AnacAssistantTests(unittest.TestCase):
         with patch.dict(os.environ, {"OPENAI_API_KEY": ""}):
             app = AppTest.from_file(str(ROOT / "app.py"), default_timeout=20).run()
         self.assertEqual(app.session_state.active_view, "Appalti ANAC")
-        self.assertEqual([tab.label for tab in app.tabs],
-                         ["Appalti ANAC", "Analisi ANAC", "Frequenza acquisti"])
+        self.assertEqual([tab.label for tab in app.tabs], ["Appalti ANAC", "Analisi ANAC"])
         self.assertTrue(app.text_input(key="anac_prompt").disabled)
         self.assertEqual(len(app.get("bidi_component")), 1)
         self.assertFalse(app.exception, list(app.exception))
@@ -449,7 +448,7 @@ class AnacAssistantTests(unittest.TestCase):
             self.assertEqual(app.sidebar.multiselect(key="anac_year").value, [2026])
             self.assertTrue(any("Anno di pubblicazione · 2025" in caption.value for caption in app.caption))
 
-            app.session_state["active_view"] = "Spesa pro capite"
+            app.session_state["active_view"] = "Analisi ANAC"
             app.run()
             app.session_state["active_view"] = "Appalti ANAC"
             app.run()

@@ -100,9 +100,7 @@ class DashboardTests(unittest.TestCase):
         self.assertTrue(any("Nessun importo positivo" in info.value for info in app.info))
 
     def test_frequency_heatmap_and_procurement_share_lot_scope(self):
-        app = AppTest.from_file(str(ROOT / "app.py"), default_timeout=20).run()
-        app.session_state["active_view"] = "Frequenza acquisti"
-        app.run()
+        app = AppTest.from_string("from app import show_cig_frequency\nshow_cig_frequency()", default_timeout=20).run()
         center = "DIREZIONE DI AREA POLITICHE CULTURALI"
         app.sidebar.selectbox(key="frequency_cpv").set_value("22113000-5").run()
         heatmap = app.get("vega_lite_chart")[1].proto
@@ -114,6 +112,7 @@ class DashboardTests(unittest.TestCase):
         state = {"frequency_heatmap": {"selection": {"heatmap_cell": [{"centro": center, "periodo": "2025-T4"}]}}}
         with patch("app.st.session_state", state):
             open_anac_heatmap_cell(["Cultura e sport"], "22113000-5", True)
+        app = AppTest.from_file(str(ROOT / "app.py"), default_timeout=20).run()
         for key, value in state.items():
             if key != "frequency_heatmap":
                 app.session_state[key] = value
@@ -138,10 +137,9 @@ class DashboardTests(unittest.TestCase):
         self.assertTrue(any("2023" in caption.value and "aggiudicatari" in caption.value for caption in app.caption))
 
     def test_supply_comparison_lists_candidates_by_cost_center(self):
-        app = AppTest.from_file(str(ROOT / "app.py"), default_timeout=20).run()
-        app.session_state["active_view"] = "Frequenza acquisti"
-        app.run()
-        app.radio(key="frequency_view").set_value("Confronto fornitori").run()
+        app = AppTest.from_string(
+            "from app import show_supply_comparisons\nshow_supply_comparisons(embedded=True)", default_timeout=20,
+        ).run()
         self.assertFalse(app.exception, list(app.exception))
         heatmap = app.get("vega_lite_chart")[0].proto
         self.assertEqual(list(heatmap.selection_mode), ["overlap"])
@@ -157,22 +155,22 @@ class DashboardTests(unittest.TestCase):
             "B959132000", "B9595B377A", "B973F01074", "B9743A2258", "B9744E08C2",
         })
 
-        app.sidebar.radio(key="supply_match_date").set_value("Aggiudicazione").run()
-        app.sidebar.selectbox(key="supply_match_period").set_value((2025, 2)).run()
-        app.sidebar.selectbox(key="supply_match_center").set_value(
+        app.radio(key="supply_match_date").set_value("Aggiudicazione").run()
+        app.selectbox(key="supply_match_period").set_value((2025, 2)).run()
+        app.selectbox(key="supply_match_center").set_value(
             "DIREZIONE DI AREA INFRASTRUTTURE OO.PP. - MANUTENZIONE E VERDE PUBBLICO",
         ).run()
-        app.sidebar.multiselect(key="supply_match_level").set_value(["Titoli simili"]).run()
+        app.multiselect(key="supply_match_level").set_value(["Titoli simili"]).run()
         self.assertFalse(app.exception, list(app.exception))
         self.assertEqual(app.dataframe[0].value["Coppie di lotti"].tolist(), [1])
         self.assertEqual(set(app.dataframe[1].value["CIG"]), {"B6C293199A", "B6CA2D0705"})
 
-        app.sidebar.radio(key="supply_match_date").set_value("Pubblicazione").run()
-        app.sidebar.selectbox(key="supply_match_period").set_value(None)
-        app.sidebar.selectbox(key="supply_match_center").set_value(None)
-        app.sidebar.multiselect(key="supply_match_level").set_value([])
-        app.sidebar.radio(key="supply_match_type").set_value("SERVIZI").run()
-        app.sidebar.selectbox(key="supply_match_cpv").set_value("90910000").run()
+        app.radio(key="supply_match_date").set_value("Pubblicazione").run()
+        app.selectbox(key="supply_match_period").set_value(None)
+        app.selectbox(key="supply_match_center").set_value(None)
+        app.multiselect(key="supply_match_level").set_value([])
+        app.radio(key="supply_match_type").set_value("SERVIZI").run()
+        app.selectbox(key="supply_match_cpv").set_value("90910000").run()
         self.assertFalse(app.exception, list(app.exception))
         plotted = convert_arrow_bytes_to_pandas_df(app.get("vega_lite_chart")[0].proto.data.data)
         self.assertEqual(set(plotted["cpv"]), {"90910000"})
@@ -180,9 +178,7 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual((cleaning["fornitori"], cleaning["lotti"], cleaning["casi"]), (4, 6, 4))
 
     def test_purchase_frequency_uses_anac_history_and_smartcig(self):
-        app = AppTest.from_file(str(ROOT / "app.py"), default_timeout=20).run()
-        app.session_state["active_view"] = "Frequenza acquisti"
-        app.run()
+        app = AppTest.from_string("from app import show_cig_frequency\nshow_cig_frequency()", default_timeout=20).run()
         self.assertFalse(app.exception, list(app.exception))
         total = len({lot.cig for path in (ANAC_FILE, HISTORICAL_CIG_FILE) for lot in read_procurement(path)})
         self.assertEqual(app.metric[1].value, italian_number(total))
@@ -193,7 +189,9 @@ class DashboardTests(unittest.TestCase):
         app.sidebar.checkbox(key="frequency_awarded").check().run()
         self.assertEqual([metric.value for metric in app.metric], ["641", "690", "4 / 4"])
 
-        app.radio(key="frequency_view").set_value("SmartCIG 2023").run()
+        app = AppTest.from_string(
+            "from app import show_smartcig_frequency\nshow_smartcig_frequency()", default_timeout=20,
+        ).run()
         self.assertFalse(app.exception, list(app.exception))
         self.assertEqual(app.metric[0].value, "3.489")
         app.text_input(key="smartcig_search").set_value("fornitura carta fotocopie 2023").run()
@@ -201,10 +199,7 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(app.dataframe[0].value["CIG"].tolist(), ["Z883C996DE"])
 
     def test_pilot_partitions_purchase_events_from_frameworks_and_links_details(self):
-        app = AppTest.from_file(str(ROOT / "app.py"), default_timeout=20).run()
-        app.session_state["active_view"] = "Frequenza acquisti"
-        app.run()
-        app.radio(key="frequency_view").set_value("Dettaglio pilota").run()
+        app = AppTest.from_string("from app import show_purchase_pilot\nshow_purchase_pilot()", default_timeout=20).run()
         self.assertFalse(app.exception, list(app.exception))
         self.assertFalse(app.error, list(app.error))
         self.assertEqual({metric.label: metric.value for metric in app.metric}, {
@@ -266,10 +261,6 @@ class DashboardTests(unittest.TestCase):
         app.sidebar.multiselect(key="pilot_family").set_value(["Carta per fotocopie"]).run()
         self.assertEqual(app.metric[0].value, "2")
         self.assertEqual(len(next(table.value for table in app.dataframe if "CIG accordo quadro" in table.value)), 4)
-        app.session_state["active_view"] = "Appalti ANAC"
-        app.run()
-        self.assertEqual(app.metric[0].value, italian_number(len(read_procurement(ANAC_FILE))))
-        self.assertFalse(json.loads(app.get("bidi_component")[0].proto.json).get("purchaseFrequency"))
 
     def test_anac_insights_show_coordination_and_procedure_values(self):
         app = AppTest.from_file(str(ROOT / "app.py"), default_timeout=20).run()

@@ -81,17 +81,14 @@ VIEW_INPUTS = {
     "Appalti ANAC": (
         "anac_year", "anac_period", "anac_type", "anac_center", "anac_category", "anac_cpv",
         "anac_awarded", "anac_awardee", "anac_measure", "anac_treemap_group",
+        "smartcig_search", "pilot_year", "pilot_family", "pilot_supplier",
+        "supply_match_type", "supply_match_date", "supply_match_period", "supply_match_cpv",
+        "supply_match_center", "supply_match_level",
     ),
     "Analisi ANAC": (
         "insights_cpv", "insights_coordination_period", "insights_procedure_center", "insights_procedure",
         "insights_pair", "insight_years", "insight_treemap_group", "insight_treemap_category_detail",
         "insight_treemap_center_detail",
-    ),
-    "Frequenza acquisti": (
-        "frequency_view", "frequency_year", "frequency_center", "frequency_category", "frequency_cpv", "frequency_awarded",
-        "frequency_quarter", "smartcig_search", "pilot_year", "pilot_family", "pilot_supplier", "pilot_detail",
-        "supply_match_type", "supply_match_date", "supply_match_period", "supply_match_cpv",
-        "supply_match_center", "supply_match_level",
     ),
 }
 
@@ -2677,22 +2674,6 @@ def show_supply_comparisons(*, embedded: bool = False) -> Sequence[ProcurementLo
     return list(selected_lots.values())
 
 
-def show_purchase_frequency() -> None:
-    st.subheader("Frequenza acquisti")
-    view = st.radio(
-        "Vista", ("Storico ANAC", "Confronto fornitori", "SmartCIG 2023", "Dettaglio pilota"),
-        horizontal=True, key="frequency_view",
-    )
-    if view == "Storico ANAC":
-        show_cig_frequency()
-    elif view == "Confronto fornitori":
-        show_supply_comparisons()
-    elif view == "SmartCIG 2023":
-        show_smartcig_frequency()
-    else:
-        show_purchase_pilot()
-
-
 def show_purchase_pilot(*, embedded: bool = False) -> Sequence[PilotLot] | None:
     st.caption(
         "Campione pilota. Ogni acquisto conta una volta per CIG, inclusi i contratti applicativi. "
@@ -2785,7 +2766,7 @@ def main() -> None:
     st.set_page_config(page_title="Appalti del Comune di Genova", layout="wide")
     st.title("Appalti del Comune di Genova")
 
-    procurement, insights, pilot = st.tabs(
+    procurement, insights = st.tabs(
         list(VIEW_INPUTS), default="Appalti ANAC", key="active_view", on_change="rerun",
     )
     active_view = st.session_state.active_view
@@ -2800,14 +2781,9 @@ def main() -> None:
     if procurement.open:
         with procurement, st.container(key="anac_dashboard"):
             show_procurement()
-        return
-    if insights.open:
+    elif insights.open:
         with insights:
             show_anac_insights()
-        return
-    if pilot.open:
-        with pilot:
-            show_purchase_frequency()
 
 
 if __name__ == "__main__":
