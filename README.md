@@ -6,9 +6,13 @@ The **Appalti ANAC** tab covers lots published in 2024–2026. Its network links
 
 Use the quarterly slider or **Riproduci** to follow the network by the lot’s publication quarter. Positions, the camera, and the bubble-size scale stay fixed across quarters. The caption shows how many lots have a linked awardee or a reported award amount, and pinning a bubble reveals its quarterly trend. The starting view aggregates all periods within the sidebar filters. The time slider applies to the network. The totals and tables follow the sidebar filters.
 
+Select a network bubble or a **Mappa delle spese** tile to see the lots in **Dati della selezione**. When the assistant is enabled, **Commento AI** highlights patterns in the selected lots within the active filters.
+
 The awardee export joins to lots by CIG. The awardee table links suppliers to their categories and counts the distinct lots in each category. The lot table shows all linked awardees for each CIG. Monetary figures are counted once per lot because the source gives lot-level amounts.
 
 **Analisi ANAC** uses the 2024–2025 exports to show where cost centres could review similar direct awards together. The value chart offers centres with enough single-lot procedures to match the lot count of their largest multi-lot procedure. It selects single-lot procedures by proximity to the multi-lot procedure’s first publication date. All lots in a procedure must belong to the selected centre. The supplier-team detail shows distinct procedures alongside lots won together.
+
+At the top of **Analisi ANAC**, the spending treemap starts with the 2024–2026 export. Select a CPV category or cost centre and click **Analizza**, or ask a question in **Chiedi dei lotti**. Try `Quali centri hanno pubblicato più lotti nel 2025 per Informatica, ufficio e telecomunicazioni?` or `Confronta il numero di affidamenti diretti nel 2025 e nel 2026`. Use **Verifica i lotti** to inspect the records behind a finding. Similar descriptions published close together are candidates to review for coordination.
 
 The **Frequenza acquisti** tab opens on quarterly procedure and lot counts from the 2023–2026 ordinary CIG exports. Filter by publication year, CPV category or code, or awarded status. Use **SmartCIG 2023** to search the separate archive by contract title and see record counts by reporting quarter. **Dettaglio pilota** ranks families by reported award value and compares the dates and suppliers of their last two observed purchases. The supplier table and quarterly network offer additional detail. Framework agreements are references and their call-offs count as purchase events. Select a CIG to inspect offers and unit prices where available.
 
@@ -50,11 +54,15 @@ To open the Analisi ANAC views below the network, ask `Mostrami dove coordinare 
 
 For the bubble network, try `Aggiungi i centri di costo alla rete`, then `Nascondi i collegamenti diretti tra centri di costo e aggiudicatari` to simplify it. Use a cost centre, a CPV category, or an awardee as a filter or highlight. For example, ask `Filtra la rete sulla categoria Cultura e sport` to show the matching lots and related nodes. The network filter applies to the graph, while the dashboard totals and tables follow the sidebar.
 
-The [ANAC tool guide](docs/anac-tooling.md) covers extending the tools. Use the [ANAC plot-tool skill](skills/anac-plot-tools/SKILL.md) when designing a new chart or comparison. The assistant code, tool definitions, and [runtime instructions](dashboard_agents/anac/instructions.md) live in `dashboard_agents/anac/`.
+The [ANAC tool guide](docs/anac-tooling.md) covers extending the tools. Use the [ANAC plot-tool skill](skills/anac-plot-tools/SKILL.md) when designing a new chart or comparison. The assistant code and tool definitions live in `dashboard_agents/anac/`. The [ANAC prompts](dashboard_agents/anac/prompts/) are in its `prompts/` folder.
 
 Open **Consumi e costi dell’assistente** in **Appalti ANAC** to see the total estimated OpenAI spend in USD and the last 25 requests. The tracker counts every API call in a request and flags calls whose token usage was unavailable. Estimates use [GPT-6 Luna Standard rates](https://developers.openai.com/api/docs/models/gpt-6-luna). History starts with the first request after setup and stores usage totals without prompt text.
 
 History is shared across this server’s dashboard sessions and persists in `.anac-usage.sqlite3`. Set `ANAC_USAGE_DB` to a file on a writable persistent volume if the app directory is read-only or ephemeral.
+
+The **Analisi ANAC** assistant uses the same API key and shows its own requests in **Consumi e costi dell’assistente**. The server-wide log in **Appalti ANAC** labels new requests by page. The assistant reads capped aggregates within the selected scope and can inspect up to 20 public lot records in a turn after querying those aggregates. The shipped [`ANAC_Descrizioni_Embeddings_2024-2026.sqlite3`](datasets/ANAC_Descrizioni_Embeddings_2024-2026.sqlite3) is read-only in the app. Deploy it beside the matching CSV so restarts and deployments reuse the vectors.
+
+When replacing the ANAC CSV, run `python -m anac_embeddings` once with `OPENAI_API_KEY` set. The command sends only distinct public descriptions to the embedding endpoint, reuses unchanged vectors, resumes interrupted batches, and replaces the published file after validating coverage. Version and deploy the CSV and SQLite file together. Aggregate analysis remains available when the embedding artifact is unavailable.
 
 ## Verify
 

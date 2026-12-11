@@ -3,3 +3,4 @@ __pycache__/
 .env
 .streamlit/secrets.toml
 .anac-usage.sqlite3*
+datasets/*.sqlite3.build*

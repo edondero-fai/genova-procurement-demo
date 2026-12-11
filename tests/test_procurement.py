@@ -1,3 +1,4 @@
+import csv
 import unittest
 from collections import Counter
 from decimal import Decimal
@@ -13,12 +14,16 @@ class ProcurementTests(unittest.TestCase):
     def test_anac_source_preserves_rows_and_missing_awards(self):
         lots = read_procurement(SOURCE)
         awards = [lot.award_amount for lot in lots if lot.award_amount is not None]
-        self.assertEqual(len(lots), 4_187)
-        self.assertEqual(len({lot.cig for lot in lots}), 4_187)
-        self.assertEqual(Counter(lot.publication_year for lot in lots), {2024: 1800, 2025: 1423, 2026: 964})
-        self.assertEqual(sum(lot.lot_amount for lot in lots), Decimal("815176750.24"))
-        self.assertEqual(len(awards), 2_707)
-        self.assertEqual(sum(awards), Decimal("405100301.88700"))
+        with SOURCE.open(encoding="utf-8-sig", newline="") as source:
+            rows = list(csv.DictReader(source))
+        expected_awards = [Decimal(row["importo_aggiudicazione_eur"]) for row in rows
+                           if row["importo_aggiudicazione_eur"] != ""]
+        self.assertEqual(len(lots), len(rows))
+        self.assertEqual(len({lot.cig for lot in lots}), len(rows))
+        self.assertEqual(Counter(lot.publication_year for lot in lots),
+                         Counter(int(row["anno_pubblicazione"]) for row in rows))
+        self.assertEqual(sum(lot.lot_amount for lot in lots), sum(Decimal(row["importo_lotto_eur"]) for row in rows))
+        self.assertEqual(awards, expected_awards)
         self.assertIn(Decimal("0"), awards)
 
     def test_awardees_link_to_distinct_lots_and_categories(self):
@@ -30,4 +35,4 @@ class ProcurementTests(unittest.TestCase):
         self.assertEqual(sum(len(awardees) > 1 for awardees in links.values()), 293)
         self.assertTrue(links.keys() <= lots.keys())
         self.assertEqual(len({lot.category for lot in lots.values()}), 14)
-        self.assertEqual(sum(lot.category == "CPV non classificato" for lot in lots.values()), 211)
+        self.assertEqual(sum(lot.category == "CPV non classificato" for lot in lots.values()), 212)

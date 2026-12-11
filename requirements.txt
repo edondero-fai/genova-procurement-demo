@@ -2,3 +2,4 @@ streamlit>=1.55,<2
 altair>=5,<7
 pydantic>=2.10,<3
 openai>=2,<3
+numpy>=1.26,<3

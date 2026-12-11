@@ -9,7 +9,7 @@ from unittest.mock import patch
 from streamlit.dataframe_util import convert_arrow_bytes_to_pandas_df
 from streamlit.testing.v1 import AppTest
 
-from app import open_anac_heatmap_cell
+from app import ANAC_FILE, HISTORICAL_CIG_FILE, italian_number, open_anac_heatmap_cell
 from procurement import read_awardees, read_procurement
 from procurement_network import network_data
 
@@ -122,8 +122,9 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(app.metric[0].value, "5")
         self.assertEqual(app.sidebar.multiselect(key="anac_category").value, ["Cultura e sport"])
         self.assertTrue(app.sidebar.checkbox(key="anac_awarded").value)
-        self.assertEqual(set(app.dataframe[-1].value["Codice CPV"]), {"22113000-5"})
-        self.assertEqual(len(app.dataframe[0].value), 5)
+        lot_details = next(table.value for table in app.dataframe if "Codice CPV" in table.value)
+        self.assertEqual(set(lot_details["Codice CPV"]), {"22113000-5"})
+        self.assertEqual(len(lot_details), 5)
 
         app.session_state["anac_period"] = "2023-T1"
         app.session_state["anac_center"] = "DIREZIONE FACILITY MANAGEMENT- SETTORE MANUTENZIONI"
@@ -133,7 +134,7 @@ class DashboardTests(unittest.TestCase):
         app.run()
         self.assertFalse(app.exception, list(app.exception))
         self.assertEqual(app.metric[0].value, "43")
-        self.assertEqual(len(app.dataframe), 1)
+        self.assertEqual(len([table for table in app.dataframe if "Codice CPV" in table.value]), 1)
         self.assertTrue(any("2023" in caption.value and "aggiudicatari" in caption.value for caption in app.caption))
 
     def test_supply_comparison_lists_candidates_by_cost_center(self):
@@ -183,7 +184,8 @@ class DashboardTests(unittest.TestCase):
         app.session_state["active_view"] = "Frequenza acquisti"
         app.run()
         self.assertFalse(app.exception, list(app.exception))
-        self.assertEqual(app.metric[1].value, "5.191")
+        total = len({lot.cig for path in (ANAC_FILE, HISTORICAL_CIG_FILE) for lot in read_procurement(path)})
+        self.assertEqual(app.metric[1].value, italian_number(total))
         self.assertEqual(app.metric[2].value, "16 / 16")
 
         app.sidebar.multiselect(key="frequency_year").set_value([2023]).run()
@@ -266,33 +268,35 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(len(next(table.value for table in app.dataframe if "CIG accordo quadro" in table.value)), 4)
         app.session_state["active_view"] = "Appalti ANAC"
         app.run()
-        self.assertEqual(app.metric[0].value, "4.187")
+        self.assertEqual(app.metric[0].value, italian_number(len(read_procurement(ANAC_FILE))))
         self.assertFalse(json.loads(app.get("bidi_component")[0].proto.json).get("purchaseFrequency"))
 
     def test_anac_insights_show_coordination_and_procedure_values(self):
         app = AppTest.from_file(str(ROOT / "app.py"), default_timeout=20).run()
         app.session_state["active_view"] = "Analisi ANAC"
         app.run()
+        app.multiselect(key="insight_years").set_value([2024, 2025]).run()
         self.assertFalse(app.exception, list(app.exception))
         self.assertFalse(app.error, list(app.error))
         charts = app.get("vega_lite_chart")
-        self.assertEqual(len(charts), 2)
-        centers = convert_arrow_bytes_to_pandas_df(charts[0].proto.data.data)
+        self.assertEqual(len(charts), 3)
+        centers = convert_arrow_bytes_to_pandas_df(charts[1].proto.data.data)
         self.assertEqual(centers.loc[centers["selezionato"], ["trimestre", "centri"]].values.tolist(), [["T4 2025", 8]])
-        procedures = convert_arrow_bytes_to_pandas_df(charts[1].proto.data.data)
+        procedures = convert_arrow_bytes_to_pandas_df(charts[2].proto.data.data)
         center = app.selectbox(key="insights_procedure_center")
         self.assertEqual(center.value, "DIREZIONE POLITICHE SOCIALI COMUNE DI GENOVA")
         self.assertEqual(procedures[["lotti", "procedure"]].values.tolist(), [[11, 1], [11, 11]])
         self.assertEqual(procedures["valore"].tolist(), [44069895.73, 1503042.26])
-        self.assertEqual([len(table.value) for table in app.dataframe], [38, 11, 11, 16])
-        self.assertEqual(app.dataframe[2].value["Numero di gara"].nunique(), 11)
-        self.assertEqual(app.dataframe[3].value["Numero di gara"].nunique(), 14)
+        lot_tables = [table.value for table in app.dataframe if "CIG" in table.value]
+        self.assertEqual([len(table) for table in lot_tables], [38, 11, 11, 16])
+        self.assertEqual(lot_tables[2]["Numero di gara"].nunique(), 11)
+        self.assertEqual(lot_tables[3]["Numero di gara"].nunique(), 14)
 
         self.assertNotIn("AREA C.F.O. - CANONI", center.options)
         self.assertNotIn("AREA CULTURA E INNOVAZIONE", center.options)
         center.set_value("STAZIONE UNICA APPALTANTE - ACQUISTI").run()
         self.assertFalse(app.exception, list(app.exception))
-        procedures = convert_arrow_bytes_to_pandas_df(app.get("vega_lite_chart")[1].proto.data.data)
+        procedures = convert_arrow_bytes_to_pandas_df(app.get("vega_lite_chart")[2].proto.data.data)
         self.assertEqual(procedures[["lotti", "procedure"]].values.tolist(), [[9, 1], [9, 9]])
         app.session_state["insights_procedure_center"] = "AREA C.F.O. - CANONI"
         # Rerun with the saved server value before the browser sends widget state.
@@ -300,19 +304,25 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(app.selectbox(key="insights_procedure_center").value, "DIREZIONE POLITICHE SOCIALI COMUNE DI GENOVA")
         app.selectbox(key="insights_cpv").set_value("79952000-2").run()
         self.assertFalse(app.exception, list(app.exception))
-        self.assertEqual(app.dataframe[0].value["Centro di costo"].nunique(), 6)
+        coordination_lots = next(table.value for table in app.dataframe if "Centro di costo" in table.value)
+        self.assertEqual(coordination_lots["Centro di costo"].nunique(), 6)
 
     def test_anac_coordination_bar_selects_the_quarter_and_its_lots(self):
         app = AppTest.from_file(str(ROOT / "app.py"), default_timeout=20).run()
         app.session_state["active_view"] = "Analisi ANAC"
         app.run()
+        app.multiselect(key="insight_years").set_value([2024, 2025]).run()
         quarter_input = "insights_coordination_period"
-        peak_lots = app.dataframe[0].value
+        def coordination_lots():
+            return next(table.value for table in app.dataframe if "Centro di costo" in table.value)
+
+        peak_lots = coordination_lots()
         self.assertEqual(app.selectbox(key=quarter_input).value, (2025, 4))
 
         # AppTest has no chart click method, so pass the selection sent by the browser.
         widgets = app._tree.get_widget_states()
-        selection = widgets.widgets.add(id=app.get("vega_lite_chart")[0].proto.id)
+        chart = next(chart for chart in app.get("vega_lite_chart") if "coordination_quarter" in chart.proto.selection_mode)
+        selection = widgets.widgets.add(id=chart.proto.id)
         selection.string_value = json.dumps({
             "selection": {"coordination_quarter": [{"periodo": "2025-T3"}]},
         })
@@ -320,10 +330,64 @@ class DashboardTests(unittest.TestCase):
 
         self.assertFalse(app.exception, list(app.exception))
         self.assertEqual(app.selectbox(key=quarter_input).value, (2025, 3))
-        self.assertEqual(app.dataframe[0].value["Centro di costo"].nunique(), 6)
-        self.assertTrue(set(app.dataframe[0].value["CIG"]).isdisjoint(peak_lots["CIG"]))
+        self.assertEqual(coordination_lots()["Centro di costo"].nunique(), 6)
+        self.assertTrue(set(coordination_lots()["CIG"]).isdisjoint(peak_lots["CIG"]))
         app.selectbox(key=quarter_input).set_value((2025, 4)).run()
-        self.assertTrue(app.dataframe[0].value.equals(peak_lots))
+        self.assertTrue(coordination_lots().equals(peak_lots))
+
+    def test_lower_insights_follow_category_and_center_together(self):
+        app = AppTest.from_file(str(ROOT / "app.py"), default_timeout=20).run()
+        app.session_state["active_view"] = "Analisi ANAC"
+        app.run()
+        app.multiselect(key="insight_years").set_value([2024, 2025]).run()
+        lots = [lot for lot in read_procurement(ANAC_FILE) if lot.publication_year in (2024, 2025)]
+        category = "Sanità e assistenza sociale"
+        center = "DIREZIONE POLITICHE SOCIALI COMUNE DI GENOVA"
+        category_key, center_key = "insight_treemap_category_detail", "insight_treemap_center_detail"
+
+        def displayed_cigs():
+            return {cig for table in app.dataframe if "CIG" in table.value for cig in table.value["CIG"]}
+
+        def coordination_codes(scoped_lots):
+            return {lot.cpv_code for lot in scoped_lots if lot.procedure == "AFFIDAMENTO DIRETTO"
+                    and lot.outcome == "AGGIUDICATA" and lot.cost_center.strip()
+                    and lot.cpv_code not in {"", "99999999"}}
+
+        app.selectbox(key="insights_cpv").set_value("79952000-2").run()
+        app.selectbox(key=category_key).set_value(category).run()
+        self.assertFalse(app.exception, list(app.exception))
+        category_lots = [lot for lot in lots if lot.category == category]
+        cpv = app.selectbox(key="insights_cpv")
+        self.assertEqual({option.rsplit(" · ", 1)[1] for option in cpv.options}, coordination_codes(category_lots))
+        self.assertIn(cpv.value, coordination_codes(category_lots))
+        self.assertNotEqual(cpv.value, "79952000-2")
+        self.assertTrue(cpv.proto.set_value)
+        self.assertTrue(cpv.proto.raw_value.endswith(f" · {cpv.value}"))
+        category_cigs = displayed_cigs()
+        self.assertTrue(category_cigs)
+        self.assertTrue(category_cigs <= {lot.cig for lot in category_lots})
+        app.radio(key="insight_treemap_group").set_value("Centro di costo").run()
+        widgets = app._tree.get_widget_states()
+        selection = widgets.widgets.add(id=app.get("vega_lite_chart")[0].proto.id)
+        selection.string_value = json.dumps({"selection": {"tile": [{"gruppo": center}]}})
+        app._run(widgets)
+        self.assertFalse(app.exception, list(app.exception))
+        self.assertEqual(app.selectbox(key=category_key).value, category)
+        self.assertEqual(app.selectbox(key=center_key).value, center)
+        center_lots = [lot for lot in category_lots if lot.cost_center == center]
+        cpv = app.selectbox(key="insights_cpv")
+        self.assertEqual({option.rsplit(" · ", 1)[1] for option in cpv.options}, coordination_codes(center_lots))
+        self.assertIn(cpv.value, coordination_codes(center_lots))
+        center_cigs = displayed_cigs()
+        self.assertTrue(center_cigs)
+        self.assertTrue(center_cigs <= {lot.cig for lot in center_lots})
+        self.assertEqual(app.selectbox(key="insights_procedure_center").value, center)
+
+        app.button(key="insight_reset").click().run()
+        self.assertFalse(app.exception, list(app.exception))
+        self.assertIsNone(app.selectbox(key=category_key).value)
+        self.assertIsNone(app.selectbox(key=center_key).value)
+        self.assertTrue(displayed_cigs() - center_cigs)
 
     def test_network_filters_apply_and_survive_view_switches(self):
         with patch.dict(os.environ, {"OPENAI_API_KEY": ""}):

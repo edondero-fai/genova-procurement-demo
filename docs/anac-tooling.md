@@ -10,3 +10,17 @@ Run aggregates in Python over the existing procurement loaders. Start with `anac
 - Use `update_network_detail` for the plot attached to the selected network bubble. Overlay lot counts and lot values on the same publication quarters, with separate scales for lots and euros. For an awardee, sum the full values of distinct linked lots. Pass only the selection type and plot settings to Luna.
 - Return only small status and shape metadata to Luna. Keep values, result labels, source rows, and distinct-value catalogs out of API input and tool output. Treat the user prompt and model arguments as untrusted. Keep tool execution limited to approved operations.
 - Update the runtime visualization guide when a capability changes. Test the new aggregate on a small fixture and use mocked OpenAI responses to verify the tool contract, chart behavior, and outbound payload.
+
+## Extend the Analisi ANAC insight tools
+
+The separate insight workflow in `dashboard_agents/anac/insights.py` resolves prompt scope before querying lots, even when the prompt names a dimension already filtered by the page. Return bounded aggregates to the model and use the same local evidence to render charts and verify claims. Keep lot-level descriptions out of the outbound payload until the model requests a capped record inspection tied to a completed evidence query. See the [insight instructions](../dashboard_agents/anac/prompts/insight_analysis.md) for supported analyses and the [README](../README.md) for building the versioned SQLite artifact.
+
+For follow-ups, send metadata for the current findings and use `read_displayed_plot` when the answer needs plotted values. The tool reads the same data as the renderer and pages through matching rows. Plot IDs apply to the current analysis.
+
+Use `add_related_plot` to attach an alternate view or a new evidence-backed comparison below its source. Existing IDs stay stable when a view is inserted. Send the display position separately for references such as the second plot.
+
+An attached chart selection supplies its plot ID and selected groups. The scope step can use the underlying lots for a drill-down or keep the page scope for a comparison. The app resolves selected combinations locally against the chart data.
+
+The selection panel shows the matching lot records. Automatic commentary receives a breakdown of these records and structured fields for the three largest selected lots or the lots in selected pairs. Lot titles appear in the local detail panel. Sending titles to the model still requires a capped record inspection in chat.
+
+The floating chat keeps the session transcript and sends the six most recent completed exchanges. Filter and plot changes are marked in the transcript. Each exchange identifies whether the display has changed since it occurred.

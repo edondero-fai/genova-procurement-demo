@@ -19,7 +19,7 @@ from .usage import TurnUsage
 MODEL = "gpt-6-luna"
 MAX_CALLS = 8
 TURN_SECONDS = 30
-GUIDE = Path(__file__).with_name("instructions.md")
+GUIDE = Path(__file__).with_name("prompts") / "dashboard_assistant.md"
 
 
 class TurnEnd(ToolInput):

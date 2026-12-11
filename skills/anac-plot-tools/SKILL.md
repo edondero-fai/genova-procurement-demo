@@ -32,5 +32,5 @@ For explicit change, define the baseline and comparison periods and whether the 
 
 ## Validate the result
 
-- Describe the chart choices supported by the deployed schemas in [Luna's instructions](../../dashboard_agents/anac/instructions.md). If an explicit comparison needs a calculation the query layer cannot perform, surface that limitation and offer a view of the underlying levels.
+- Describe the chart choices supported by the deployed schemas in [Luna's instructions](../../dashboard_agents/anac/prompts/dashboard_assistant.md). If an explicit comparison needs a calculation the query layer cannot perform, surface that limitation and offer a view of the underlying levels.
 - Validate the intended query grain, scope, units, and shape in code. Keep computed values and detail rows local. Return only query status and shape to Luna. Verify the change with prompts that differ only in intent, such as “mostra il valore per trimestre” and “mostra la variazione rispetto al trimestre precedente.”

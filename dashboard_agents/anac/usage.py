@@ -60,8 +60,11 @@ class TurnUsage:
         self.cost += input_cost + output_cost
 
 
-def save_usage(path: Path, started: datetime, model: str, completed: bool, usage: TurnUsage) -> None:
+def save_usage(
+    path: Path, started: datetime, model: str, completed: bool, usage: TurnUsage, *, view: str | None = None,
+) -> None:
     with closing(sqlite3.connect(path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
         db.execute("""
             CREATE TABLE IF NOT EXISTS assistant_usage (
                 id INTEGER PRIMARY KEY,
@@ -74,19 +77,22 @@ def save_usage(path: Path, started: datetime, model: str, completed: bool, usage
                 cached_tokens INTEGER NOT NULL,
                 cache_write_tokens INTEGER NOT NULL,
                 output_tokens INTEGER NOT NULL,
-                cost INTEGER NOT NULL
+                cost INTEGER NOT NULL,
+                view TEXT
             )
         """)
+        if "view" not in {row[1] for row in db.execute("PRAGMA table_info(assistant_usage)")}:
+            db.execute("ALTER TABLE assistant_usage ADD COLUMN view TEXT")
         db.execute("""
             INSERT INTO assistant_usage
                 (started, model, completed, calls, reported_calls,
-                 input_tokens, cached_tokens, cache_write_tokens, output_tokens, cost)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 input_tokens, cached_tokens, cache_write_tokens, output_tokens, cost, view)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (started.isoformat(timespec="seconds"), model, completed, usage.calls, usage.reported_calls,
-              usage.input_tokens, usage.cached_tokens, usage.cache_write_tokens, usage.output_tokens, usage.cost))
+              usage.input_tokens, usage.cached_tokens, usage.cache_write_tokens, usage.output_tokens, usage.cost, view))
 
 
-def usage_history(path: Path) -> tuple[sqlite3.Row | None, list[sqlite3.Row]]:
+def usage_history(path: Path, *, view: str | None = None) -> tuple[sqlite3.Row | None, list[sqlite3.Row]]:
     if not path.exists():
         return None, []
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
@@ -94,10 +100,18 @@ def usage_history(path: Path) -> tuple[sqlite3.Row | None, list[sqlite3.Row]]:
         db.execute("BEGIN")
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'assistant_usage'").fetchone():
             return None, []
+        has_view = "view" in {column[1] for column in db.execute("PRAGMA table_info(assistant_usage)")}
+        if view is not None and not has_view:
+            return None, []
+        condition = " WHERE view = ?" if view is not None else ""
+        params = (view,) if view is not None else ()
         summary = db.execute("""
             SELECT COUNT(*) AS requests, SUM(calls) AS calls, SUM(reported_calls) AS reported_calls,
                    SUM(input_tokens + output_tokens) AS tokens, SUM(cost) AS cost
             FROM assistant_usage
-        """).fetchone()
-        recent = db.execute("SELECT * FROM assistant_usage ORDER BY id DESC LIMIT 25").fetchall()
+        """ + condition, params).fetchone()
+        page_column = "" if has_view else ", NULL AS view"
+        recent = db.execute(
+            f"SELECT *{page_column} FROM assistant_usage{condition} ORDER BY id DESC LIMIT 25", params,
+        ).fetchall()
     return summary, recent

@@ -265,7 +265,7 @@ def trend_rows(result: Aggregate, query: AggregateQuery) -> list[tuple[tuple[str
     return [(key, values.get(key)) for key in keys]
 
 
-def aggregate_anac(data: AnacData, inherited: Scope, query: AggregateQuery) -> Aggregate:
+def aggregate_anac(data: AnacData, inherited: Scope, query: AggregateQuery, *, max_rows: int = MAX_ROWS) -> Aggregate:
     if len(set(query.group_by)) != len(query.group_by):
         raise QueryError("Scegli dimensioni di raggruppamento diverse.")
     if query.top_n is not None and (len(query.group_by) != 1 or TIME.intersection(query.group_by)):
@@ -325,7 +325,7 @@ def aggregate_anac(data: AnacData, inherited: Scope, query: AggregateQuery) -> A
         if award_index is not None:
             keys = tuple(data.names[key] if index == award_index else key for index, key in enumerate(keys))
         rows.append((keys, value))
-    if len(rows) > MAX_ROWS and query.top_n is None:
+    if len(rows) > max_rows and query.top_n is None:
         raise QueryError("Il risultato è troppo ampio. Restringi i filtri o chiedi una classifica.")
     rows.sort(key=lambda row: row[0])
     truncated = query.top_n is not None and len(rows) > query.top_n

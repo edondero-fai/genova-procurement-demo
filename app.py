@@ -5,10 +5,11 @@ import logging
 import os
 import sqlite3
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
+from functools import partial
 from itertools import accumulate
 from pathlib import Path
 
@@ -19,13 +20,18 @@ from pydantic import ValidationError
 from streamlit.delta_generator import DeltaGenerator
 
 from dashboard_agents.anac.agent import MODEL, run_turn
+from dashboard_agents.anac.insights import (
+    DEFAULT_REQUEST, MATCH_DAYS, SELECTION_GUIDE, SIMILARITY_THRESHOLD, DisplayedPlot, InsightExchange, InsightReply,
+    InsightResult, InsightView, PlotSelection, explain_plot_selection, insight_dimension_label, resolve_plot_selection,
+    request_selection_commentary, run_insights, selection_commentary_payload, selection_lot_metadata,
+)
 from dashboard_agents.anac.tools import (
     ANALYSIS_SLOT, NETWORK, ChartSpec as AnacChartSpec, Layout as AnacLayout, UpdateNetworkDetail, chart_shape,
     overlay_amount_result,
 )
 from dashboard_agents.anac.usage import USD_SCALE, TurnUsage, save_usage, usage_history
+from anac_embeddings import ARTIFACT_NAME, read_embeddings, source_hash
 from anac_queries import (
-    ANALYSIS_YEARS,
     DIMENSION_LABELS as ANAC_DIMENSIONS,
     METRIC_LABELS as ANAC_METRICS,
     MONEY as ANAC_MONEY,
@@ -78,7 +84,8 @@ VIEW_INPUTS = {
     ),
     "Analisi ANAC": (
         "insights_cpv", "insights_coordination_period", "insights_procedure_center", "insights_procedure",
-        "insights_pair",
+        "insights_pair", "insight_years", "insight_treemap_group", "insight_treemap_category_detail",
+        "insight_treemap_center_detail",
     ),
     "Frequenza acquisti": (
         "frequency_view", "frequency_year", "frequency_center", "frequency_category", "frequency_cpv", "frequency_awarded",
@@ -89,11 +96,11 @@ VIEW_INPUTS = {
 }
 
 
-def italian_number(value: Decimal | int, places: int = 0) -> str:
+def italian_number(value: Decimal | float | int, places: int = 0) -> str:
     return format(value, f",.{places}f").translate(str.maketrans(",.", ".,"))
 
 
-def euro(value: Decimal | int) -> str:
+def euro(value: Decimal | float | int) -> str:
     return f"€ {italian_number(value, 2)}"
 
 
@@ -120,6 +127,11 @@ def file_version(path: Path) -> tuple[Path, int, int]:
 def cached_procurement(version: tuple[Path, int, int]) -> list[ProcurementLot]:
     path, _, _ = version
     return read_procurement(path)
+
+
+@st.cache_data(max_entries=2)
+def cached_embeddings(version: tuple[Path, int, int], source: tuple[Path, int, int]):
+    return read_embeddings(version[0], source_hash(source[0]))
 
 
 @st.cache_data(max_entries=2)
@@ -205,7 +217,7 @@ def show_procurement_chart(
     lots: Sequence[ProcurementLot], counts: Counter[tuple[str, str]], names: dict[str, str], measure: str,
     links: dict[str, set[str]], awardee: str | None, periods: Sequence[tuple[int, int]], last_publication: str,
     view: NetworkView, selection: NetworkSelection | None, detail: UpdateNetworkDetail | None,
-    analysis_focus: Sequence[NetworkSelection] = (),
+    analysis_focus: Sequence[NetworkSelection] = (), *, usage_path: Path | None = None,
 ) -> None:
     st.subheader("La rete degli appalti")
     focus = view.focus
@@ -246,7 +258,8 @@ def show_procurement_chart(
     graph["landing"] = True
     graph["coverage"] = coverage(lots, links)
     graph["selection"] = None
-    if selection and (selected_lots := selected_network_lots(lots, links, awardee, view, selection)):
+    selected_lots = selected_network_lots(lots, links, awardee, view, selection) if selection else []
+    if selection and selected_lots:
         graph["selection"] = {"kind": selection.kind, "key": selection.key}
         if detail:
             totals = detail_totals(selected_lots)
@@ -270,6 +283,21 @@ def show_procurement_chart(
     )
     if measure == "award_amount" or any(node["amount"] == 0 for node in categories):
         st.caption("Il contorno indica un importo nullo o assente. Passa sul punto per leggere il valore.")
+    if selection and selected_lots:
+        dimension = ANAC_DIMENSIONS[selection.kind]
+        label = names.get(selection.key, "Aggiudicatario") if selection.kind == "awardee" else selection.key
+        note = "La selezione copre i trimestri dei filtri laterali. Il cursore cambia il trimestre della rete."
+        if selection.kind == "awardee":
+            note += " Gli importi sono riferiti ai lotti interi, anche quando gli aggiudicatari sono più di uno."
+        show_appalti_selection(
+            "anac_network", f"{dimension} · {label}", selected_lots, lots,
+            {"grafico": "Rete degli appalti", "misura_valore_categorie": ANAC_MEASURES[measure], "note": note,
+             "ultima_pubblicazione_nell_export": last_publication,
+             "selezione_per_trimestre_di_pubblicazione": {
+                 period_key(period): {"lotti": row["lot_count"], "valore_dei_lotti_eur": str(row["lot_amount"])}
+                 for period, row in sorted(detail_totals(selected_lots).items())
+             }}, usage_path,
+        )
 
 
 def treemap_tiles(
@@ -298,10 +326,13 @@ def treemap_tiles(
     )
 
 
-def show_expense_treemap(lots: Sequence[ProcurementLot], measure: str) -> None:
+def show_expense_treemap(
+    lots: Sequence[ProcurementLot], measure: str, *, prefix: str = "anac", show_breakdown: bool = True,
+    usage_path: Path | None = None,
+) -> tuple[tuple[str, str], ...]:
     st.subheader("Mappa delle spese")
     group_by = st.radio(
-        "Raggruppa per", ("Categoria CPV", "Centro di costo"), horizontal=True, key="anac_treemap_group",
+        "Raggruppa per", ("Categoria CPV", "Centro di costo"), horizontal=True, key=f"{prefix}_treemap_group",
     )
     by_category = group_by == "Categoria CPV"
     detail_dimension = "Centro di costo" if by_category else "Categoria CPV"
@@ -321,23 +352,24 @@ def show_expense_treemap(lots: Sequence[ProcurementLot], measure: str) -> None:
     )
     if not groups:
         st.info(f"{amount_label} · Nessun importo positivo per i filtri selezionati.")
-        return
+        return ()
 
-    st.caption(f"{amount_label} · Clicca un rettangolo per vedere la composizione per {detail_dimension.lower()}.")
-    view_key = f"anac_treemap_{'category' if by_category else 'center'}"
+    action = (f"vedere la composizione per {detail_dimension.lower()}" if show_breakdown else "selezionare i lotti da analizzare")
+    st.caption(f"{amount_label} · Clicca un rettangolo per {action}.")
+    view_key = f"{prefix}_treemap_{'category' if by_category else 'center'}"
     detail_key = f"{view_key}_detail"
     revision_key = f"{view_key}_revision"
     revision = st.session_state.get(revision_key, 0)
     chart_key = f"{view_key}_{revision}" if revision else view_key
 
-    def reset_tile_selection() -> None:
+    def reset_tile_selection(key: str) -> None:
         # A picker change lets the previously clicked tile fire a new selection.
-        st.session_state[revision_key] = revision + 1
+        st.session_state[key] = st.session_state.get(key, 0) + 1
 
     def select_tile() -> None:
-        selected = st.session_state[chart_key].selection.tile
-        if selected:
-            st.session_state[detail_key] = selected[0]["gruppo"]
+        selected = st.session_state[chart_key].selection.get("tile", [])
+        if selected and (group := selected[0].get("gruppo")) in totals:
+            st.session_state[detail_key] = group
 
     selection = alt.selection_point(name="tile", fields=["gruppo"], toggle=False, clear=False)
     if by_category:
@@ -362,6 +394,10 @@ def show_expense_treemap(lots: Sequence[ProcurementLot], measure: str) -> None:
         y2="y1:Q",
         color=alt.Color("gruppo:N", legend=None, scale=color_scale),
     ).add_params(selection)
+    if not show_breakdown and (active_tile := st.session_state.get(detail_key)) in totals:
+        tiles = tiles.encode(
+            opacity=alt.condition(alt.datum.gruppo == active_tile, alt.value(1), alt.value(0.55)),
+        )
     labels = chart.transform_filter("height * (datum.y1 - datum.y0) >= 26 && width * (datum.x1 - datum.x0) >= 44").mark_text(
         align="left", baseline="top", dx=8, dy=7,
         limit=alt.ExprRef(expr="width * (datum.x1 - datum.x0) - 16"),
@@ -370,9 +406,38 @@ def show_expense_treemap(lots: Sequence[ProcurementLot], measure: str) -> None:
         (tiles + labels).properties(height=400).configure_view(stroke=None),
         width="stretch", on_select=select_tile, selection_mode="tile", key=chart_key,
     )
+    if not show_breakdown:
+        other_totals = defaultdict(Decimal)
+        for parts in breakdown.values():
+            for detail, amount in parts.items():
+                other_totals[detail] += amount
+        group_options = [group for group, _ in groups]
+        detail_options = sorted((detail for detail, total in other_totals.items() if total > 0),
+                                key=lambda detail: (-other_totals[detail], detail))
+        category_options, center_options = (
+            (group_options, detail_options) if by_category else (detail_options, group_options)
+        )
+        filters = []
+        category, center = st.columns(2)
+        for column, dimension, key, label, options in (
+            (category, "category", "category", "Categoria CPV", category_options),
+            (center, "cost_center", "center", "Centro di costo", center_options),
+        ):
+            picker_key = f"{prefix}_treemap_{key}"
+            widget_key = f"{picker_key}_detail"
+            if st.session_state.get(widget_key) not in options:
+                st.session_state.pop(widget_key, None)
+            value = column.selectbox(
+                label, options, index=None, placeholder="Tutti", key=widget_key,
+                on_change=reset_tile_selection, args=(f"{picker_key}_revision",),
+            )
+            if value is not None:
+                filters.append((dimension, value))
+        return tuple(filters)
+
     group = st.selectbox(
         "Gruppo da esplorare", [group for group, _ in groups], index=None,
-        placeholder="Seleziona un gruppo", key=detail_key, on_change=reset_tile_selection,
+        placeholder="Seleziona un gruppo", key=detail_key, on_change=reset_tile_selection, args=(revision_key,),
     )
     if group is not None:
         total = totals[group]
@@ -389,6 +454,15 @@ def show_expense_treemap(lots: Sequence[ProcurementLot], measure: str) -> None:
             },
             hide_index=True,
         )
+        selected_lots = [lot for lot in lots if (lot.category if by_category else cost_center_label(lot.cost_center)) == group]
+        show_appalti_selection(
+            view_key, f"{group_by} · {group}", selected_lots, lots,
+            {"grafico": "Mappa delle spese", "misura_visualizzata": amount_label,
+             "importo_visualizzato_eur": str(total), "totale_dei_riquadri_visibili_eur": str(sum(value for _, value in groups))},
+            usage_path,
+        )
+        return (("category" if by_category else "cost_center", group),)
+    return ()
 
 
 def show_awardee_categories(
@@ -416,10 +490,10 @@ def show_awardee_categories(
     )
 
 
-def show_anac_usage(path: Path) -> None:
+def show_anac_usage(path: Path, *, view: str | None = None) -> None:
     with st.expander("Consumi e costi dell’assistente"):
         try:
-            summary, recent = usage_history(path)
+            summary, recent = usage_history(path, view=view)
         except sqlite3.Error:
             logger.exception("Could not read ANAC assistant usage")
             st.warning("Lo storico dei consumi non è disponibile.")
@@ -435,10 +509,11 @@ def show_anac_usage(path: Path) -> None:
         missing_calls = summary["calls"] - summary["reported_calls"]
         if missing_calls:
             st.warning(f"Consumi non comunicati dall’API per {italian_number(missing_calls)} chiamate.")
-        st.caption("Ultime 25 richieste su questo server. Stime in USD alla tariffa standard OpenAI.")
+        st.caption(f"Ultime 25 richieste · {view or 'Questo server'} · Stime in USD alla tariffa standard OpenAI.")
         st.dataframe(
             [{
                 "Data e ora (UTC)": row["started"][:19].replace("T", " "),
+                **({"Pagina": row["view"] or "—"} if view is None else {}),
                 "Modello": row["model"],
                 "Esito": "Completata" if row["completed"] else "Interrotta",
                 "Chiamate con consumi": f"{row['reported_calls']}/{row['calls']}",
@@ -454,12 +529,16 @@ def show_anac_usage(path: Path) -> None:
         )
 
 
+def anac_assistant_window() -> DeltaGenerator:
+    launcher = st.container(key="anac_assistant_launcher", width="content")
+    return launcher.popover("Assistente ANAC", icon=":material/chat:", type="primary")
+
+
 def show_anac_assistant(
     data: AnacData, scope: AnacScope, layout: AnacLayout, selection: NetworkSelection | None,
-    periods: Sequence[tuple[int, int]], progress: DeltaGenerator,
+    periods: Sequence[tuple[int, int]], progress: DeltaGenerator, usage_path: Path,
 ) -> AnacLayout:
     enabled = bool(os.getenv("OPENAI_API_KEY"))
-    usage_path = Path(os.getenv("ANAC_USAGE_DB") or ROOT / ".anac-usage.sqlite3")
     with st.form("anac_assistant", clear_on_submit=True, border=False):
         prompt = st.text_input(
             "Chiedi all’assistente ANAC",
@@ -519,11 +598,10 @@ def show_anac_assistant(
                 feedback.error("Assistente ANAC non disponibile. Controlla la configurazione e riprova.")
             finally:
                 try:
-                    save_usage(usage_path, started, MODEL, completed, usage)
+                    save_usage(usage_path, started, MODEL, completed, usage, view="Appalti ANAC")
                 except sqlite3.Error:
                     logger.exception("Could not save ANAC assistant usage")
                     st.warning("Non è stato possibile registrare i consumi di questa richiesta.")
-    show_anac_usage(usage_path)
     if (layout.charts or layout.analysis or layout.network_measure
             or layout.network_view != NetworkView() or layout.network_detail) and st.button(
         "Ripristina dashboard ANAC", key="anac_reset",
@@ -955,9 +1033,11 @@ def show_procurement() -> None:
     network_position = st.container()
     analysis_position = st.container(key="anac_analysis_slot")
     progress = analysis_position.empty()
-    with st.container(key="anac_assistant_launcher", width="content"):
-        with st.popover("Assistente ANAC", icon=":material/chat:", type="primary"):
-            layout = show_anac_assistant(data, scope, layout, selection, periods, progress)
+    usage_path = Path(os.getenv("ANAC_USAGE_DB") or ROOT / ".anac-usage.sqlite3")
+    commentary_usage_path = usage_path if os.getenv("OPENAI_API_KEY") else None
+    with anac_assistant_window():
+        layout = show_anac_assistant(data, scope, layout, selection, periods, progress, usage_path)
+        usage_position = st.container()
     if not lots:
         network_position.info("Nessun lotto corrisponde ai filtri ANAC.")
         with analysis_position:
@@ -966,6 +1046,8 @@ def show_procurement() -> None:
         for chart_id, spec in layout.charts.items():
             if chart_id != ANALYSIS_SLOT:
                 show_anac_aggregate(chart_id, spec, data, scope)
+        with usage_position:
+            show_anac_usage(usage_path)
         return
 
     st.subheader("Appalti in cifre")
@@ -994,13 +1076,16 @@ def show_procurement() -> None:
             show_procurement_chart(
                 lots, counts, names, layout.network_measure or measure, links, awardee, periods,
                 last_publication, network_view, selection, layout.network_detail, analysis_focus,
+                usage_path=commentary_usage_path,
             )
     progress.empty()
     for chart_id, spec in layout.charts.items():
         if chart_id not in {NETWORK, ANALYSIS_SLOT}:
             show_anac_aggregate(chart_id, spec, data, scope)
     with st.container(border=True):
-        show_expense_treemap(lots, measure)
+        show_expense_treemap(lots, measure, usage_path=commentary_usage_path)
+    with usage_position:
+        show_anac_usage(usage_path)
     with st.container(key="anac_awardee_section"):
         show_awardee_categories(lots, counts, links, names)
     details = st.container(key="anac_lot_section")
@@ -1046,31 +1131,36 @@ def show_anac_coordination(lots: Sequence[ProcurementLot]) -> Sequence[Procureme
         ):
             by_category[lot.cpv_code][publication_quarter(lot)].append(lot)
 
-    candidates = {}
-    for cpv, quarters in by_category.items():
-        counts = {period: len({lot.cost_center for lot in rows}) for period, rows in quarters.items()}
-        peak = max(counts, key=lambda period: (counts[period], len(quarters[period]), period))
-        if counts[peak] > 1:
-            candidates[cpv] = (counts, peak)
-
-    if not candidates:
-        st.info("Nessuna categoria con più centri di costo nello stesso trimestre.")
+    quarter_input = "insights_coordination_period"
+    if not by_category:
+        st.session_state.pop("insights_cpv", None)
+        st.session_state.pop(quarter_input, None)
+        st.info("Nessun affidamento diretto aggiudicato con un codice CPV nel perimetro selezionato.")
         return
 
-    codes = sorted(candidates, key=lambda code: (-max(candidates[code][0].values()), code))
+    center_counts = {
+        cpv: {period: len({lot.cost_center for lot in rows}) for period, rows in quarters.items()}
+        for cpv, quarters in by_category.items()
+    }
+    codes = sorted(by_category, key=lambda code: (-max(center_counts[code].values()), code))
     labels = {code: next(iter(by_category[code].values()))[0].cpv.capitalize() for code in codes}
-    quarter_input = "insights_coordination_period"
+    if st.session_state.get("insights_cpv") not in by_category:
+        # Set the new value explicitly so the existing browser widget updates on rerun.
+        st.session_state["insights_cpv"] = codes[0]
+        st.session_state.pop(quarter_input, None)
     cpv = st.selectbox(
         "Categoria da esaminare", codes, format_func=lambda code: f"{labels[code]} · {code}", key="insights_cpv",
+        help="Codici CPV degli affidamenti diretti aggiudicati nel perimetro selezionato.",
         on_change=lambda: st.session_state.pop(quarter_input, None),
     )
-    counts, peak = candidates[cpv]
+    counts = center_counts[cpv]
     lots_by_period = by_category[cpv]
+    peak = max(counts, key=lambda period: (counts[period], len(lots_by_period[period]), period))
     quarters = sorted(lots_by_period, reverse=True)
-    quarter = st.session_state.get(quarter_input, peak)
+    quarter = st.session_state.get(quarter_input)
     if quarter not in lots_by_period:
         quarter = peak
-        st.session_state.pop(quarter_input, None)
+        st.session_state[quarter_input] = quarter
     quarter_lots = lots_by_period[quarter]
     quarter_label = display_period(period_key(quarter))
     st.markdown(
@@ -1116,7 +1206,7 @@ def show_anac_coordination(lots: Sequence[ProcurementLot]) -> Sequence[Procureme
     )
     st.markdown("##### Verifica i centri e i lotti")
     st.selectbox(
-        "Trimestre di pubblicazione", quarters, index=quarters.index(peak),
+        "Trimestre di pubblicazione", quarters,
         format_func=lambda period: display_period(period_key(period)), key=quarter_input,
     )
     st.dataframe(
@@ -1128,10 +1218,13 @@ def show_anac_coordination(lots: Sequence[ProcurementLot]) -> Sequence[Procureme
         column_config={"Valore del lotto (€)": st.column_config.NumberColumn(format="%.2f")},
         hide_index=True, width="stretch",
     )
-    st.markdown(
-        "**Decisione da valutare.** Confrontare i capitolati e le scadenze dei centri "
-        "prima di valutare un acquisto congiunto. Un codice CPV può comprendere esigenze diverse."
-    )
+    if counts[quarter] > 1:
+        st.markdown(
+            "**Decisione da valutare.** Confrontare i capitolati e le scadenze dei centri "
+            "prima di valutare un acquisto congiunto. Un codice CPV può comprendere esigenze diverse."
+        )
+    else:
+        st.caption("In questo trimestre il codice CPV compare in un solo centro di costo nel perimetro selezionato.")
     return quarter_lots
 
 
@@ -1187,7 +1280,7 @@ def show_anac_procedure_insight(lots: Sequence[ProcurementLot]) -> Sequence[Proc
     comparison = []
     for label, rows, procedure_count in (
         ("Gara multilotto", largest_lots, 1),
-        ("Gare a lotto unico", comparison_lots, len(comparison_lots)),
+        ("Gare con un lotto nel perimetro", comparison_lots, len(comparison_lots)),
     ):
         value = sum(lot.lot_amount for lot in rows)
         comparison.append({
@@ -1195,7 +1288,7 @@ def show_anac_procedure_insight(lots: Sequence[ProcurementLot]) -> Sequence[Proc
             "valore": float(value), "etichetta": euro(value),
             "asse": f"{label}|{italian_number(len(rows))} lotti",
         })
-    st.caption("Le gare a lotto unico sono quelle pubblicate più vicino alla prima pubblicazione della gara multilotto.")
+    st.caption("Tra le gare con un lotto nel perimetro, il confronto usa quelle pubblicate più vicino alla gara multilotto.")
     base = alt.Chart(alt.Data(values=comparison), description="Valore dei lotti per gruppo di procedure").encode(
         x=alt.X(
             "asse:N", title=None, sort=[row["asse"] for row in comparison],
@@ -1234,7 +1327,7 @@ def show_anac_procedure_insight(lots: Sequence[ProcurementLot]) -> Sequence[Proc
             column_config={"Valore del lotto (€)": st.column_config.NumberColumn(format="%.2f")},
             hide_index=True, width="stretch",
         )
-    with st.expander("Verifica le gare a lotto unico del confronto"):
+    with st.expander("Verifica le gare con un lotto nel perimetro"):
         st.dataframe(
             [
                 {"Numero di gara": lot.procedure_id, "CIG": lot.cig, "Pubblicazione": lot.published_on[:10],
@@ -1283,27 +1376,592 @@ def show_supplier_teams(
     return team_lots
 
 
+def reset_insight_selection() -> None:
+    st.session_state.pop("insight_plot_candidate", None)
+    st.session_state.pop("insight_plot_selection", None)
+    st.session_state.pop("insight_selection_commentary", None)
+    st.session_state["insight_selection_revision"] = st.session_state.get("insight_selection_revision", 0) + 1
+
+
+def reset_insight_view(all_years: list[int]) -> None:
+    st.session_state["insight_years"] = all_years
+    st.session_state["insight_treemap_group"] = "Categoria CPV"
+    st.session_state["insight_prompt"] = ""
+    st.session_state.pop("insight_scope_key", None)
+    for group in ("category", "center"):
+        st.session_state[f"insight_treemap_{group}_detail"] = None
+        revision_key = f"insight_treemap_{group}_revision"
+        st.session_state[revision_key] = st.session_state.get(revision_key, 0) + 1
+
+
+def insight_selected_indices(rows: list[dict], state: dict) -> tuple[int, ...]:
+    brush = state.get("insight_area", {})
+    if brush:
+        def matches(row: dict) -> bool:
+            for field, selected in brush.items():
+                value = row.get(field)
+                if (isinstance(value, (int, float)) and len(selected) == 2
+                        and all(isinstance(bound, (int, float)) for bound in selected)):
+                    if not min(selected) <= value <= max(selected):
+                        return False
+                elif value is None or value not in selected:
+                    return False
+            return True
+
+        return tuple(index for index, row in enumerate(rows) if matches(row))
+    selected = {point.get("_plot_row") for point in state.get("insight_marks", [])}
+    return tuple(index for index in range(len(rows)) if index in selected)
+
+
+def format_insight_value(value: Decimal | float | int, unit: str, *, signed: bool = False) -> str:
+    sign = "+" if signed and value > 0 else ""
+    if unit == "EUR":
+        return f"{sign}{euro(value)}"
+    places = {"percent": 2, "points": 2, "score": 3}.get(unit, 0)
+    suffix = {"percent": "%", "points": " p.p.", "days": " gg"}.get(unit, "")
+    return f"{sign}{italian_number(value, places)}{suffix}"
+
+
+def insight_selection_comparison(view: InsightView, plot: DisplayedPlot, index: int, unit: str) -> str:
+    evidence = view.evidence
+    keys, value = evidence.rows[index]
+    time_dimensions = ANAC_TIME.intersection(evidence.dimensions)
+    if len(time_dimensions) == 1:
+        dimension, = time_dimensions
+        axis = evidence.dimensions.index(dimension)
+        period = keys[axis]
+        year = int(period[:4])
+        if dimension == "quarter":
+            quarter = int(period[-1])
+            previous = f"{year}-T{quarter - 1}" if quarter > 1 else f"{year - 1}-T4"
+            if {period, previous} & evidence.partial_quarters:
+                return ""
+        else:
+            previous = str(year - 1)
+        baseline = dict(evidence.rows).get((*keys[:axis], previous, *keys[axis + 1:]))
+        if baseline is not None:
+            change = format_insight_value(value - baseline, "points" if unit == "percent" else unit, signed=True)
+            return f"Differenza rispetto a {insight_dimension_label(dimension, previous)} · {change}"
+        return ""
+    if time_dimensions or not keys:
+        return ""
+
+    peers = [other for group, other in evidence.rows if other is not None
+             and (plot.kind != "heatmap" or group[0] == keys[0])]
+    details = []
+    if len(peers) > 1:
+        rank = 1 + sum(other > value for other in peers)
+        scope = f" per {plot.rows[index][0]}" if plot.kind == "heatmap" else ""
+        details.append(f"{rank}º posto su {len(peers)} gruppi visibili{scope}")
+    if evidence.additive and not evidence.omitted:
+        values = [other for _, other in evidence.rows if other is not None]
+        total = sum(values)
+        if len(values) > 1 and total > 0 and min(values) >= 0:
+            share = format_insight_value(Decimal(value) * 100 / Decimal(total), "percent")
+            label = "totale disponibile nel perimetro" if evidence.missing else "totale nel perimetro"
+            details.append(f"{share} del {label}")
+    return " · ".join(details)
+
+
+def summarize_selection(view: InsightView, plot: DisplayedPlot, selection: PlotSelection) -> tuple[str, str]:
+    indices = sorted({index for index in selection.row_indices if 0 <= index < len(plot.rows)})
+    if selection.plot_id != plot.plot_id or not indices:
+        return "", ""
+
+    if len(indices) > 1:
+        ranges = []
+        for column, (label, unit) in enumerate(plot.measures.items(), start=len(plot.dimensions)):
+            values = [plot.rows[index][column] for index in indices if plot.rows[index][column] is not None]
+            if values:
+                low, high = format_insight_value(min(values), unit), format_insight_value(max(values), unit)
+                ranges.append(f"{label} · {low}" if low == high else f"{label} · da {low} a {high}")
+                if not plot.pairs and view.evidence.additive and len(values) == len(indices):
+                    ranges.append(f"Totale selezione · {format_insight_value(sum(values), unit)}")
+        label = "coppie selezionate" if plot.pairs else "elementi selezionati"
+        return f"{italian_number(len(indices))} {label}", " · ".join(ranges) or "Valori non disponibili"
+
+    index = indices[0]
+    if plot.pairs:
+        score, gap, left, right = plot.pairs[index]
+        date_label, = (label for label, unit in plot.measures.items() if unit == "days")
+        return (f"CIG {left.cig} · CIG {right.cig}",
+                f"{date_label} · {italian_number(gap)} · Similarità coseno · {format_insight_value(score, 'score')}")
+
+    *groups, value = plot.rows[index]
+    label, = plot.measures
+    unit = plot.measures[label]
+    display = format_insight_value(value, unit) if value is not None else "Valore non disponibile"
+    summary = " · ".join((*map(str, groups), label, display))
+    if plot.kind == "metric":
+        return summary, " · ".join((*view.scope_labels, f"{italian_number(len(view.evidence.lots))} lotti nel perimetro"))
+    return summary, insight_selection_comparison(view, plot, index, unit) if value is not None else ""
+
+
+def set_insight_plot_candidate(plot_id: str, indices: Sequence[int]) -> None:
+    if indices:
+        st.session_state["insight_plot_candidate"] = PlotSelection(plot_id, tuple(indices))
+    elif (previous := st.session_state.get("insight_plot_candidate")) and previous.plot_id == plot_id:
+        st.session_state.pop("insight_plot_candidate", None)
+
+
+def show_selection_records(lots: Sequence[ProcurementLot], pairs: Sequence[dict] = ()) -> None:
+    with st.expander(f"Dati della selezione · {italian_number(len(lots))} lotti distinti"):
+        procedures = len({lot.procedure_id for lot in lots if lot.procedure_id})
+        awards = sum(lot.award_amount is not None for lot in lots)
+        st.caption(f"{italian_number(procedures)} procedure con numero di gara · "
+                   f"Importi di aggiudicazione disponibili per {italian_number(awards)} lotti su "
+                   f"{italian_number(len(lots))}")
+        if pairs:
+            st.caption("Coppie selezionate")
+            st.dataframe(pairs, hide_index=True)
+        st.dataframe(
+            [{**selection_lot_metadata(lot), "Oggetto del lotto": lot.title,
+              "Valore del lotto (€)": float(lot.lot_amount), "Importo di aggiudicazione (€)": (
+                  float(lot.award_amount) if lot.award_amount is not None else None
+              )} for lot in lots],
+            hide_index=True,
+            column_order=("CIG", "Oggetto del lotto", "Numero di gara", "Tipo di procedura", "Centro di costo",
+                          "Codice CPV", "Categoria CPV", "Esito", "Pubblicazione", "Aggiudicazione",
+                          "Valore del lotto (€)", "Importo di aggiudicazione (€)"),
+            column_config={label: st.column_config.NumberColumn(format="%.2f")
+                           for label in ("Valore del lotto (€)", "Importo di aggiudicazione (€)")},
+        )
+
+
+def show_selection_commentary(
+    usage_path: Path, page: str, widget_key: str, selection_key: PlotSelection | str,
+    request: Callable[[OpenAI, TurnUsage], str],
+) -> None:
+    state_key = "anac_selection_commentary" if page == "Appalti ANAC" else "insight_selection_commentary"
+    cache = st.session_state.setdefault(state_key, {})
+    cache_key = (SELECTION_GUIDE, widget_key, selection_key)
+    if cache_key not in cache:
+        started = datetime.now(UTC)
+        usage = TurnUsage()
+        commentary = None
+        try:
+            with st.spinner("Cerco un confronto per la selezione…"), OpenAI(max_retries=0) as client:
+                commentary = request(client, usage)
+        except (OpenAIError, ValueError):
+            logger.warning("ANAC selection commentary unavailable", exc_info=True)
+        cache[cache_key] = commentary
+        if len(cache) > 24:
+            cache.pop(next(iter(cache)))
+        try:
+            save_usage(usage_path, started, MODEL, commentary is not None, usage, view=page)
+        except sqlite3.Error:
+            logger.exception("Could not save ANAC selection commentary usage")
+    if commentary := cache[cache_key]:
+        st.caption("Commento AI")
+        st.text(commentary)
+    else:
+        st.caption("Commento sulla selezione non disponibile.")
+        st.button("Riprova", key=f"insight_commentary_retry_{widget_key}",
+                  on_click=cache.pop, args=(cache_key, None))
+
+
+def show_appalti_selection(
+    widget_key: str, label: str, selected_lots: Sequence[ProcurementLot], visible_lots: Sequence[ProcurementLot],
+    context: dict, usage_path: Path | None,
+) -> None:
+    selected = tuple({lot.cig: lot for lot in selected_lots}.values())
+    with st.container(border=True):
+        st.text(label)
+        commentary_slot = st.container() if usage_path is not None else None
+        show_selection_records(selected)
+    if commentary_slot is not None:
+        visible = {lot.cig: lot for lot in visible_lots}
+        awards = [lot.award_amount for lot in visible.values() if lot.award_amount is not None]
+        payload = selection_commentary_payload(
+            {**context, "titolo": label, "perimetro_dei_filtri": {
+                "lotti_distinti": len(visible),
+                "valore_dei_lotti_eur": str(sum(lot.lot_amount for lot in visible.values())),
+                "lotti_con_importo_di_aggiudicazione": len(awards),
+                "importi_di_aggiudicazione_disponibili_eur": str(sum(awards)) if awards else None,
+            }}, selected,
+        )
+        with commentary_slot:
+            show_selection_commentary(usage_path, "Appalti ANAC", widget_key, payload,
+                                      lambda client, usage: request_selection_commentary(client, payload, usage))
+
+
+def show_insight_selection(view: InsightView, plot: DisplayedPlot, usage_path: Path | None) -> None:
+    candidate = st.session_state.get("insight_plot_candidate")
+    if not candidate or candidate.plot_id != plot.plot_id:
+        return
+    summary, detail = summarize_selection(view, plot, candidate)
+    if not summary:
+        return
+    lots, context = resolve_plot_selection(view, plot, candidate)
+    attached = candidate == st.session_state.get("insight_plot_selection")
+
+    def attach_selection() -> None:
+        st.session_state["insight_plot_selection"] = candidate
+
+    with st.container(border=True):
+        st.text(summary)
+        if detail:
+            st.caption(detail)
+        commentary_slot = st.container() if usage_path is not None else None
+        if lots:
+            show_selection_records(lots, context["groups"] if plot.pairs else ())
+        st.button(
+            "Selezione aggiunta alla chat" if attached else "Usa selezione in chat",
+            key=f"insight_attach_{plot.plot_id}", on_click=attach_selection,
+            type="primary" if attached else "secondary", icon=":material/check:" if attached else None,
+        )
+    if commentary_slot is not None:
+        with commentary_slot:
+            show_selection_commentary(
+                usage_path, "Analisi ANAC", plot.plot_id, candidate,
+                lambda client, usage: explain_plot_selection(
+                    client, view, plot, candidate, (summary, detail), usage, selected_lots=lots,
+                ),
+            )
+
+
+def show_selectable_insight_chart(
+    chart: alt.Chart, plot_id: str, rows: list[dict], *, brush_axes: list[str],
+) -> None:
+    revision = st.session_state.get("insight_selection_revision", 0)
+    chart_key = f"insight_{plot_id}_{revision}"
+    marks = alt.selection_point(name="insight_marks", fields=["_plot_row"], clear="dblclick")
+    area = alt.selection_interval(
+        name="insight_area", encodings=brush_axes,
+        clear="click[event.item && event.item.datum && isValid(event.item.datum._plot_row)], dblclick",
+        translate=False, zoom=False,
+    )
+    indexed = [{**row, "_plot_row": index} for index, row in enumerate(rows)]
+    chart = chart.properties(
+        data=alt.Data(values=indexed), usermeta={"embedOptions": {"renderer": "svg"}},
+    ).add_params(marks, area)
+
+    def select_marks() -> None:
+        set_insight_plot_candidate(plot_id, insight_selected_indices(rows, st.session_state[chart_key].selection))
+
+    st.altair_chart(
+        chart, width="stretch", key=chart_key, on_select=select_marks,
+        selection_mode=["insight_marks", "insight_area"],
+    )
+
+
+def show_insight_result(result: InsightResult, *, usage_path: Path | None = None) -> None:
+    st.caption(" · ".join((*result.scope_labels, f"{italian_number(len(result.lots))} lotti nel perimetro")))
+    if result.lots:
+        st.caption(f"Pubblicazioni dal {min(lot.published_on for lot in result.lots)} "
+                   f"al {max(lot.published_on for lot in result.lots)}")
+    if result.message:
+        st.info(result.message)
+    elif not result.findings:
+        st.info("L’analisi non ha individuato risultati da approfondire per questi lotti.")
+    if result.inspected:
+        st.caption(f"Record consultati dall’assistente per approfondire gli aggregati: {result.inspected}.")
+
+    views = {view.plot_id: view for view in result.views()}
+    if any(view.finding.chart not in {"metric", "table"} for view in views.values()):
+        st.caption("Fai clic su un elemento o trascina sul grafico per vedere il dettaglio della selezione.")
+
+    def select_table_rows(plot_id: str, key: str) -> None:
+        set_insight_plot_candidate(plot_id, st.session_state[key].selection.rows)
+
+    revision = st.session_state.get("insight_selection_revision", 0)
+    for view in views.values():
+        finding, evidence = view.finding, view.evidence
+        plot = view.plot()
+        source = views.get(view.source_plot_id)
+        reuses_source = source is not None and source.evidence is evidence
+        with st.container(border=True):
+            st.markdown(f"#### {finding.title}")
+            if source:
+                st.caption(f"Grafico di origine · {source.finding.title}")
+            if not reuses_source:
+                st.write(finding.interpretation)
+            caption = [f"{italian_number(len(evidence.lots))} lotti alla base del risultato", evidence.note]
+            if view.scope_labels != result.scope_labels:
+                caption[:0] = view.scope_labels
+            if evidence.omitted:
+                caption.append(f"{evidence.omitted} gruppi oltre il limite di visualizzazione")
+            award_dates = plot.kind == "award_pairs" or view.pair_table_kind == "award_pairs"
+            if award_dates:
+                caption.append(f"Date di aggiudicazione per {len(plot.pairs)} coppie su {len(evidence.pairs)}")
+            st.caption(" · ".join(filter(None, caption)))
+            date_label = "Aggiudicazione" if award_dates else "Pubblicazione"
+            days = "Giorni tra le aggiudicazioni" if award_dates else "Giorni"
+            pairs = [
+                {"CIG 1": left.cig, f"{date_label} 1": left.awarded_on if award_dates else left.published_on,
+                 "Centro 1": left.cost_center, "Oggetto 1": left.title,
+                 "CIG 2": right.cig, f"{date_label} 2": right.awarded_on if award_dates else right.published_on,
+                 "Centro 2": right.cost_center, "Oggetto 2": right.title, days: gap,
+                 "Similarità coseno": score}
+                for score, gap, left, right in (plot.pairs or evidence.pairs)
+            ]
+            kind = plot.kind
+            if kind == "table":
+                rows = [
+                    dict(zip(plot.columns, (float(value) if isinstance(value, Decimal) else value for value in row),
+                             strict=True))
+                    for row in plot.rows
+                ]
+                formats = {"EUR": "%.2f", "percent": "%.2f", "score": "%.3f", "count": "%d", "days": "%d"}
+                table_key = f"insight_{plot.plot_id}_{revision}"
+                st.dataframe(
+                    rows, hide_index=True, width="stretch", key=table_key, selection_mode="multi-row",
+                    on_select=partial(select_table_rows, plot.plot_id, table_key),
+                    column_config={label: st.column_config.NumberColumn(format=formats[unit])
+                                   for label, unit in plot.measures.items()},
+                )
+            elif kind == "metric":
+                (label, unit), = plot.measures.items()
+                value, = plot.rows[0]
+                st.metric(label, format_insight_value(value, unit) if value is not None else None)
+                expanded = st.session_state.get("insight_plot_candidate") == PlotSelection(plot.plot_id, (0,))
+                st.button("Nascondi dettaglio" if expanded else "Mostra dettaglio",
+                          key=f"insight_metric_{plot.plot_id}_{revision}",
+                          on_click=set_insight_plot_candidate, args=(plot.plot_id, () if expanded else (0,)))
+            elif plot.pairs:
+                day_scale = alt.Scale(zero=True) if award_dates else alt.Scale(domain=[0, MATCH_DAYS])
+                chart = alt.Chart(alt.Data(values=pairs), description=finding.title).mark_circle(
+                    size=110, opacity=0.8,
+                ).encode(
+                    x=alt.X(field=days, type="quantitative", title=days if award_dates else "Giorni tra le pubblicazioni",
+                            scale=day_scale),
+                    y=alt.Y("Similarità coseno:Q", title="Similarità coseno",
+                            scale=alt.Scale(domain=[SIMILARITY_THRESHOLD, 1], nice=False)),
+                    tooltip=[alt.Tooltip(field=field, type="nominal") for field in
+                             ("CIG 1", "Centro 1", "Oggetto 1", f"{date_label} 1",
+                              "CIG 2", "Centro 2", "Oggetto 2", f"{date_label} 2")]
+                            + [alt.Tooltip(field=days, type="quantitative"), alt.Tooltip("Similarità coseno:Q", format=".3f")],
+                ).properties(height=240)
+                show_selectable_insight_chart(chart, plot.plot_id, pairs, brush_axes=["x", "y"])
+            else:
+                dimensions = list(plot.dimensions)
+                fields = list(plot.dimensions.values())
+                label, = plot.measures
+                rows = [
+                    {**dict(zip(fields, row[:-1], strict=True)),
+                     label: float(row[-1]) if row[-1] is not None else None}
+                    for row in plot.rows
+                ]
+                if kind in {"line", "heatmap"} and len(dimensions) == 2 and dimensions[1] in ANAC_TIME:
+                    dimensions.reverse()
+                    fields.reverse()
+                sort = {}
+                for field, dimension in zip(fields, dimensions):
+                    if dimension in ANAC_TIME:
+                        index = evidence.dimensions.index(dimension)
+                        sort[field] = [insight_dimension_label(dimension, key)
+                                       for key in sorted({keys[index] for keys, _ in evidence.rows})]
+                if kind == "bar" and len(fields) == 2:
+                    rows = [{**row, "Gruppo": " · ".join(row[field] for field in fields)} for row in rows]
+                base = alt.Chart(alt.Data(values=rows), description=finding.title).encode(
+                    tooltip=[*(alt.Tooltip(field=field, type="nominal") for field in fields),
+                             alt.Tooltip(field=label, type="quantitative", format=",.2f" if evidence.money or evidence.percent else ",d")],
+                )
+                value = {"field": label, "type": "quantitative"}
+                if kind == "line":
+                    chart = base.mark_line(point=True, invalid="break-paths-show-domains").encode(
+                        x=alt.X(field=fields[0], type="ordinal", sort=sort.get(fields[0])), y=alt.Y(**value),
+                    )
+                    if len(fields) == 2:
+                        chart = chart.encode(color=alt.Color(field=fields[1], type="nominal"))
+                elif kind == "heatmap":
+                    chart = base.mark_rect().encode(
+                        x=alt.X(field=fields[0], type="ordinal", sort=sort.get(fields[0])),
+                        y=alt.Y(field=fields[1], type="ordinal", sort=sort.get(fields[1])), color=alt.Color(**value),
+                    )
+                else:
+                    group = "Gruppo" if len(fields) == 2 else fields[0]
+                    chart = base.mark_bar().encode(
+                        x=alt.X(**value), y=alt.Y(field=group, type="nominal", sort=[row[group] for row in rows],
+                                                axis=alt.Axis(labelLimit=280)),
+                    ).properties(height=max(180, 22 * len(rows)))
+                axes = ["y"] if kind == "bar" else ["x", "y"]
+                show_selectable_insight_chart(chart, plot.plot_id, rows, brush_axes=axes)
+            show_insight_selection(view, plot, usage_path)
+            if reuses_source:
+                continue
+            if pairs:
+                with st.expander("Verifica le coppie più simili"):
+                    st.dataframe(pairs, hide_index=True)
+            with st.expander("Verifica i lotti"):
+                st.dataframe([
+                    {"CIG": lot.cig, "Pubblicazione": lot.published_on, "Numero di gara": lot.procedure_id,
+                     "Centro di costo": lot.cost_center, "Oggetto del lotto": lot.title,
+                     "Valore del lotto (€)": float(lot.lot_amount), "Codice CPV": lot.cpv_code}
+                    for lot in evidence.lots
+                ], hide_index=True)
+
+
+def show_insight_assistant(
+    available: tuple[ProcurementLot, ...], source: tuple[Path, int, int],
+) -> tuple[tuple[ProcurementLot, ...], tuple[str, ...]]:
+    st.subheader("Esplora gli acquisti ANAC")
+    usage_path = Path(os.getenv("ANAC_USAGE_DB") or ROOT / ".anac-usage.sqlite3")
+    if not available:
+        st.info("L’export ANAC non contiene lotti da analizzare.")
+        return (), ()
+    all_years = sorted({lot.publication_year for lot in available})
+    years = st.multiselect("Anni di pubblicazione", all_years, default=all_years, key="insight_years",
+                           placeholder="Seleziona almeno un anno")
+    lots = tuple(lot for lot in available if lot.publication_year in years)
+    last_publication = max(lot.published_on for lot in available)
+    st.caption(f"Fonte ANAC · Ultima pubblicazione nell’export: {last_publication}")
+    filters = show_expense_treemap(lots, "lot_amount", prefix="insight", show_breakdown=False)
+    labels = ("Anni di pubblicazione · " + ", ".join(map(str, years)),) if years else ("Nessun anno selezionato",)
+    for dimension, value in filters:
+        lots = tuple(lot for lot in lots if (cost_center_label(lot.cost_center) if dimension == "cost_center"
+                                            else lot.category) == value)
+        labels += (f"{ANAC_DIMENSIONS[dimension]} · {value}",)
+
+    transcript: list[InsightExchange | str] = st.session_state.setdefault("insight_transcript", [])
+    if previous_turn := st.session_state.pop("insight_chat", None):
+        if not transcript:
+            transcript.append(InsightExchange(*previous_turn, display_revision=0))
+    displayed = st.session_state.get("insight_result")
+    previous_scope = st.session_state.get("insight_scope_key")
+    scope_key = (source, tuple(years), filters)
+    if previous_scope != scope_key:
+        st.session_state["insight_scope_key"] = scope_key
+        st.session_state.pop("insight_result", None)
+        reset_insight_selection()
+        if transcript or displayed:
+            change = "Fonte ANAC aggiornata" if previous_scope and previous_scope[0] != source else "Filtri aggiornati"
+            transcript.append(" · ".join((change, *labels)))
+        displayed = None
+
+    plot_selection = st.session_state.get("insight_plot_selection")
+    enabled = bool(os.getenv("OPENAI_API_KEY"))
+    artifact = source[0].with_name(ARTIFACT_NAME)
+    vectors = {}
+    if artifact.is_file():
+        try:
+            vectors = cached_embeddings(file_version(artifact), source)
+        except (OSError, ValueError, sqlite3.Error):
+            logger.warning("ANAC embedding artifact unavailable", exc_info=True)
+    if not vectors:
+        st.caption("Confronto per similarità non disponibile per questo export.")
+    actions = st.container(horizontal=True)
+    analyze = actions.button("Analizza", type="primary", disabled=not (enabled and filters and lots), key="insight_analyze")
+    actions.button("Ripristina vista", key="insight_reset", on_click=reset_insight_view, args=(all_years,))
+    with anac_assistant_window():
+        if not enabled:
+            st.caption("Per attivare l’analisi assistita, configura OPENAI_API_KEY sul server.")
+        has_exchanges = any(isinstance(entry, InsightExchange) for entry in transcript)
+        conversation = st.container(key="insight_conversation", height=300 if has_exchanges else "content",
+                                    border=False, autoscroll=True)
+        for entry in transcript:
+            if isinstance(entry, InsightExchange):
+                conversation.chat_message("user").text(entry.question)
+                conversation.chat_message("assistant").text(entry.reply)
+            else:
+                conversation.caption(entry)
+        selection_position = st.container()
+        with st.form("insight_question", clear_on_submit=True, border=False):
+            prompt = st.text_input("Chiedi dei lotti", max_chars=1200, disabled=not (enabled and lots),
+                                   placeholder="Quali centri pubblicano più spesso affidamenti diretti nel 2025?",
+                                   key="insight_prompt")
+            submit = st.form_submit_button("Invia domanda", type="primary", disabled=not (enabled and lots))
+        usage_position = st.container()
+
+    question = prompt.strip() if submit and not analyze else ""
+    if analyze or question:
+        if question:
+            conversation.chat_message("user").text(question)
+            feedback = conversation.chat_message("assistant")
+        else:
+            feedback = st.container()
+        history = [entry for entry in transcript if isinstance(entry, InsightExchange)]
+        display_revision = len(transcript) - len(history)
+        display_change = next((entry for entry in reversed(transcript) if isinstance(entry, str)), None)
+        usage = TurnUsage()
+        started = datetime.now(UTC)
+        completed = False
+        try:
+            with feedback, st.spinner("Analisi dei lotti ANAC…"), OpenAI(max_retries=0) as client:
+                outcome = run_insights(
+                    client, DEFAULT_REQUEST.read_text(encoding="utf-8").strip() if analyze else question,
+                    available, lots, labels, vectors, usage, exploratory=analyze,
+                    selected_center=any(dimension == "cost_center" for dimension, _ in filters),
+                    displayed=displayed, history=history, display_revision=display_revision, display_change=display_change,
+                    plot_selection=plot_selection,
+                )
+            if question:
+                reply = outcome.message or "Analisi aggiornata."
+                transcript.append(InsightExchange(question, reply, display_revision))
+                feedback.text(reply)
+            if isinstance(outcome, InsightReply) and outcome.updated_display:
+                st.session_state["insight_result"] = outcome.updated_display
+                change = "Rappresentazioni aggiunte accanto ai grafici di origine."
+                transcript.append(change)
+                conversation.caption(change)
+            elif isinstance(outcome, InsightResult):
+                st.session_state["insight_result"] = outcome
+                reset_insight_selection()
+                if outcome.findings or (displayed and displayed.findings):
+                    change = "Grafici aggiornati." if outcome.findings else "Grafici precedenti rimossi."
+                    transcript.append(change)
+                    conversation.caption(change)
+            completed = True
+        except QueryError as error:
+            feedback.warning(str(error))
+        except (OpenAIError, ValidationError, OSError, ValueError):
+            logger.warning("ANAC insight turn failed", exc_info=True)
+            feedback.error("Analisi assistita non disponibile. Riprova tra poco.")
+        finally:
+            try:
+                save_usage(usage_path, started, MODEL, completed, usage, view="Analisi ANAC")
+            except sqlite3.Error:
+                logger.exception("Could not save ANAC assistant usage")
+                feedback.warning("Non è stato possibile registrare i consumi di questa richiesta.")
+    elif submit:
+        conversation.warning("Scrivi una domanda sui lotti da analizzare.")
+
+    if result := st.session_state.get("insight_result"):
+        if attached := st.session_state.get("insight_plot_selection"):
+            selected_view = next((view for view in result.views() if view.plot_id == attached.plot_id), None)
+            if selected_view:
+                plot = selected_view.plot()
+                labels_preview = [
+                    " · ".join(map(str, plot.rows[index][:len(plot.dimensions)] or plot.rows[index]))
+                    for index in attached.row_indices[:3]
+                ]
+                if len(attached.row_indices) > 3:
+                    labels_preview.append(f"+{len(attached.row_indices) - 3}")
+                with selection_position.container(border=True):
+                    st.caption(f"Selezione · {selected_view.finding.title} · {', '.join(labels_preview)}")
+                    st.button(
+                        "Rimuovi selezione", key="insight_remove_plot_selection", on_click=st.session_state.pop,
+                        args=("insight_plot_selection", None),
+                    )
+        show_insight_result(result, usage_path=usage_path if enabled else None)
+    with usage_position:
+        show_anac_usage(usage_path, view="Analisi ANAC")
+    return lots, labels
+
+
 def show_anac_insights() -> None:
-    st.subheader("Decisioni di acquisto per il Comune di Genova")
-    st.caption("ANAC · Lotti pubblicati nel 2024–2025")
+    st.html(ROOT / "anac_dashboard.css")
     try:
-        lots = {
-            lot.cig: lot for lot in cached_procurement(file_version(ANAC_FILE))
-            if str(lot.publication_year) in ANALYSIS_YEARS
-        }
+        version = file_version(ANAC_FILE)
+        available = tuple({lot.cig: lot for lot in cached_procurement(version)}.values())
     except (OSError, ValueError, csv.Error) as error:
         st.error(f"Impossibile caricare i dati ANAC. {error}")
         return
-    if not lots:
-        st.info("L’export ANAC non contiene lotti pubblicati nel 2024–2025.")
+    scoped_lots, labels = show_insight_assistant(available, version)
+    st.subheader("Approfondimenti sugli acquisti")
+    if labels:
+        st.caption(" · ".join(labels))
+    if not scoped_lots:
+        st.info("Nessun lotto nel perimetro selezionato.")
         return
 
     coordination, procedures = st.columns(2, gap="large")
     with coordination:
-        show_anac_coordination(list(lots.values()))
+        show_anac_coordination(scoped_lots)
     with procedures:
-        show_anac_procedure_insight(list(lots.values()))
+        show_anac_procedure_insight(scoped_lots)
 
+    lots = {lot.cig: lot for lot in scoped_lots}
     with st.expander("Approfondimento: fornitori che vincono insieme"):
         try:
             awardee_version = file_version(AWARDEES_FILE)

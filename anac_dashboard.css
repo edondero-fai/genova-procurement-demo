@@ -1,5 +1,4 @@
 .stApp:has(.st-key-anac_dashboard) {
-    --anac-teal: #15726e;
     --anac-accent: #8be1d8;
     --anac-ink: #edf5fc;
     --anac-muted: #b6cbde;
@@ -160,7 +159,7 @@
 
 .st-key-anac_assistant_launcher [data-testid="stPopoverButton"] {
     border: 1px solid #65c5bc;
-    background: var(--anac-teal);
+    background: #15726e;
     color: white;
     border-radius: 999px;
     padding: 0.6rem 1rem;
@@ -169,6 +168,23 @@
 
 .st-key-anac_assistant_launcher [data-testid="stPopoverButton"]:hover {
     background: #105b58;
+}
+
+[class*="st-key-insight_attach_"] button[data-testid="stBaseButton-primary"] {
+    background: #c9efbc;
+    border-color: #c9efbc;
+    color: #173c26;
+}
+
+[class*="st-key-insight_attach_"] button[data-testid="stBaseButton-primary"]:is(:hover, :active) {
+    background: #b7e5a7;
+    border-color: #b7e5a7;
+    color: #173c26;
+}
+
+/* A chart mark should stay clickable through the brush outline. */
+[data-testid="stVegaLiteChart"] .insight_area_brush path {
+    pointer-events: none;
 }
 
 @media (max-width: 40rem) {
